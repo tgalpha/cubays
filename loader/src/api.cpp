@@ -30,6 +30,7 @@
 #include "model.h"
 #include "mods.h"
 #include "modsettings.h"
+#include "modsettings_dialog.h"
 #include "notice.h"
 #include "projectdata.h"
 #include "runtime.h"
@@ -111,12 +112,7 @@ void apiPostToUi(const CuHost* self, void (*fn)(void*), void* ctx)
 // the "settings" array of its mod.json declares the ones the Settings -> Mods page shows, with
 // range, default and texts (parsed below, validated entry by entry: a bad entry is skipped and
 // logged once, the rest still show). The page writes the same file.
-struct ParsedSetting {
-    std::string key, labelEn, labelZh, hintEn, hintZh, unitsEn, unitsZh, def;
-    int type = CU_SETTING_BOOL, min = 0, max = 0;
-    std::vector<std::string> optValue, optEn, optZh;
-    std::vector<CuModSettingOption> opts;      // points into the strings above: filled once the vector is in place
-};
+using modsettings::ParsedSetting;
 constexpr size_t kMaxSettingsPerMod = 64;
 constexpr size_t kMaxLabelBytes = 256, kMaxHintBytes = 2048, kMaxUnitsBytes = 64;
 
@@ -1442,6 +1438,31 @@ int apiRepatchCodeBatch(const CuHost* self, const CuRepatchItem* items, size_t c
 } // namespace
 
 int modsettings::declaredCount(const std::string& modId) { return declaredSettingCount(modId); }
+
+std::vector<modsettings::Field> modsettings::readFields(const std::string& id)
+{
+    std::vector<Field> fields;
+    auto m = userMod(id);
+    if (!m) return fields;
+    for (auto& d : parseModSettings(id, m->dir + L"\\mod.json")) {
+        std::string text;
+        bool stored = settingGetText(id, d.key, text);
+        if (d.type == CU_SETTING_TEXT) text = effectiveText(id, d, stored ? &text : nullptr);
+        else text = stored ? normalizedText(d, text) : d.def;
+        fields.push_back({ std::move(d), text, text });
+    }
+    return fields;
+}
+
+bool modsettings::saveField(const std::string& id, const Field& field)
+{
+    ParsedSetting current;
+    const auto& d = field.spec;
+    if (!userMod(id) || !declaredSetting(id, d.key, current) || current.type != d.type ||
+        current.min != d.min || current.max != d.max || current.optValue != d.optValue ||
+        current.def != d.def) return false;
+    return commitSetting(id, d.key, field.value, true);
+}
 
 // A fresh table for this load of the mod (module must already be loaded).
 const CuHost* makeHostTable(ModInfo& mod)

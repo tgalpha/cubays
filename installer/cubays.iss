@@ -11,7 +11,7 @@
 ; Command-line switches (silent / scripted installs and tests):
 ;   /SHAREDDIR=<dir>  stub folder (default: the Shared Components folder named by HKLM\SOFTWARE\Steinberg\Shared Components\Path)
 ;   /DATADIR=<dir>    replaces %APPDATA%\Cubays        /LOCALDIR=<dir>  replaces %LOCALAPPDATA%\Cubays
-;   /CUBASEDIR=<dir>  the Cubase 16 folder to check (default: found under Program Files\Steinberg)
+;   /CUBASEDIR=<dir>  the Cubase 15 or 16 folder to check (default: found under Program Files\Steinberg)
 ;   uninstall (silent): /REMOVEDATA also removes the data; without it the data is kept
 ; The chosen folders are recorded in {app}\cubays-paths.ini so that the uninstaller removes what this setup placed.
 
@@ -34,7 +34,7 @@
 AppId={{6F1D2B7A-3C54-4E0B-9A1E-7B0C5D9E2A41}
 AppName=Cubays
 AppVersion={#AppVersion}
-AppVerName=Cubays {#AppVersion}
+AppVerName=Cubays {#AppVersion} (Cubase 15 preview)
 AppPublisher=Cubays
 AppPublisherURL=https://github.com/Cubays/cubays
 AppSupportURL=https://github.com/Cubays/cubays/issues
@@ -44,12 +44,18 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 #ifdef TestBuild
 PrivilegesRequiredOverridesAllowed=commandline
+CreateUninstallRegKey=no
 #endif
+#if VER >= EncodeVer(6, 3)
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#else
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
+#endif
 LicenseFile=..\LICENSE
 OutputDir={#OutDir}
-OutputBaseFilename=Cubays-Setup-{#AppVersion}{#Suffix}
+OutputBaseFilename=Cubays-Setup-{#AppVersion}-cubase15-preview{#Suffix}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -160,26 +166,38 @@ begin
   Result := Code = 1;
 end;
 
-function FindCubase16: String;
+function CubaseExe(const Dir: String): String;
+begin
+  Result := Dir + '\Cubase15.exe';
+  if not FileExists(Result) then Result := Dir + '\Cubase 16.exe';
+end;
+
+function FindCubase: String;
 var
-  Cand: array[0..1] of String;
+  Cand: array[0..3] of String;
   I: Integer;
 begin
   Result := '';
-  Cand[0] := ExpandConstant('{autopf64}') + '\Steinberg\Cubase 16';
-  Cand[1] := ExpandConstant('{autopf32}') + '\Steinberg\Cubase 16';
-  for I := 0 to 1 do
-    if FileExists(Cand[I] + '\Cubase 16.exe') then begin
+  Cand[0] := ExpandConstant('{autopf64}') + '\Steinberg\Cubase 15';
+  Cand[1] := ExpandConstant('{autopf64}') + '\Steinberg\Cubase 16';
+  Cand[2] := ExpandConstant('{autopf32}') + '\Steinberg\Cubase 15';
+  Cand[3] := ExpandConstant('{autopf32}') + '\Steinberg\Cubase 16';
+  for I := 0 to 3 do
+    if FileExists(CubaseExe(Cand[I])) then begin
       Result := Cand[I];
       Exit;
     end;
 end;
 
-function CubaseVersion(const Dir: String): String;
+function CheckCubase15(const Exe: String): String;
 var
   S: String;
 begin
-  if GetVersionNumbersString(Dir + '\Cubase 16.exe', S) then Result := S else Result := '';
+  Result := 'This preview requires the exact Windows x64 build of Cubase 15.0.20.226.';
+  if not GetVersionNumbersString(Exe, S) then Exit;
+  if S <> '15.0.20.226' then Exit;
+  if Lowercase(GetSHA256OfFile(Exe)) = '1e6e740f20f547f548f1f5571970efda9447de8c240f61db3538c799fc454cac' then
+    Result := '';
 end;
 
 procedure InitializeWizard;
@@ -187,13 +205,14 @@ var
   Found: String;
 begin
   Found := Trim(CmdParam('CUBASEDIR'));
-  if Found = '' then Found := FindCubase16;
-  if Found = '' then Found := ExpandConstant('{autopf64}') + '\Steinberg\Cubase 16';   // not found: the user browses, or confirms
-  CubasePage := CreateInputDirPage(wpLicense, 'Cubase 16',
-    'Where is Cubase 16 installed?',
-    'Cubays works with Cubase 16. Setup only looks at this folder to check the version; it does not write there. ' +
+  if Found = '' then Found := FindCubase;
+  if Found = '' then Found := ExpandConstant('{autopf64}') + '\Steinberg\Cubase 15';
+  CubasePage := CreateInputDirPage(wpLicense, 'Cubase 15 preview / Cubase 16',
+    'Where is Cubase installed?',
+    'Cubase 15.0.20.226 support is experimental. Some features and mods are unavailable. ' +
+    'This preview replaces any existing Cubays runtime for both versions. ' +
     'The one program file Cubays adds to the system goes to the Steinberg Shared Components folder, which is why ' +
-    'setup needs administrator rights.' + #13#10 + #13#10 + 'Select the Cubase 16 folder (the one that contains "Cubase 16.exe"), then click Next.',
+    'setup needs administrator rights.' + #13#10 + #13#10 + 'Select the folder containing Cubase15.exe or Cubase 16.exe.',
     False, '');
   CubasePage.Add('');
   CubasePage.Values[0] := Found;
@@ -207,26 +226,37 @@ end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
-  Dir, Ver: String;
+  Dir, Exe, Ver, Problem: String;
 begin
   Result := True;
   if CurPageID = CubasePage.ID then begin
     Dir := RemoveBackslashUnlessRoot(Trim(CubasePage.Values[0]));
-    if not FileExists(Dir + '\Cubase 16.exe') then begin
-      Result := SuppressibleMsgBox('"Cubase 16.exe" was not found in this folder.' + #13#10 +
-        'Cubays is made for Cubase 16 and does nothing without it. Install anyway?', mbConfirmation, MB_YESNO, IDNO) = IDYES;
+    Exe := CubaseExe(Dir);
+    if not FileExists(Exe) then begin
+      Result := SuppressibleMsgBox('No Cubase 15 or 16 executable found. Install anyway?', mbConfirmation, MB_YESNO, IDNO) = IDYES;
+    end else if ExtractFileName(Exe) = 'Cubase15.exe' then begin
+      Problem := CheckCubase15(Exe);
+      Result := Problem = '';
+      if not Result then MsgBox(Problem, mbError, MB_OK);
     end else begin
-      Ver := CubaseVersion(Dir);
-      if (Ver <> '') and (Copy(Ver, 1, 3) <> '16.') then
-        Result := SuppressibleMsgBox('This is Cubase ' + Ver + ', not version 16.' + #13#10 +
-          'Cubays only supports Cubase 16 and will stay inactive in other versions. Install anyway?',
+      if GetVersionNumbersString(Exe, Ver) and (Copy(Ver, 1, 3) <> '16.') then
+        Result := SuppressibleMsgBox('Unexpected Cubase version ' + Ver + '. Install anyway?',
           mbConfirmation, MB_YESNO, IDNO) = IDYES;
     end;
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
 begin
+  if WizardSilent then begin
+    Exe := CubaseExe(RemoveBackslashUnlessRoot(Trim(CubasePage.Values[0])));
+    if ExtractFileName(Exe) = 'Cubase15.exe' then begin
+      Result := CheckCubase15(Exe);
+      if Result <> '' then Exit;
+    end;
+  end;
   Result := '';
   while StubInUse(SharedDir('')) do
     if SuppressibleMsgBox('Cubase (or Nuendo) is using the Cubays component. Close it so that setup can replace it, then click Retry.',
@@ -283,7 +313,8 @@ begin
     'No = remove it as well (a clean slate)' + #13#10 +
     'Cancel = do not uninstall' + #13#10 + #13#10 +
     'Folders named "Cubays" inside your project folders cannot be found by this uninstaller and stay. To clear them, ' +
-    'choose Cancel and use Settings > Mods > "Clear for All Projects" in Cubase first.',
+    'choose Cancel and use Settings > Mods > "Clear for All Projects" on Cubase 16 first. ' +
+    'On Cubase 15, review the project folders manually.',
     mbConfirmation, MB_YESNOCANCEL or MB_DEFBUTTON1);
   if Btn = IDCANCEL then begin
     Result := False;

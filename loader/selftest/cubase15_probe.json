@@ -1,0 +1,9 @@
+{
+  "id": "cubase15-probe",
+  "name": "Cubase 15 SDK check",
+  "version": "1.0.0",
+  "description": "Reads track and insert counts into the local Cubays log.",
+  "cubase": ["15.0.20.226"],
+  "dll": "cubays_cubase15_probe.dll",
+  "hotReload": true
+}

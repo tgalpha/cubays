@@ -8,6 +8,7 @@
 #include "changelog_logic.h"
 #include "coreprefs.h"
 #include "cubase.h"
+#include "hooks.h"
 #include "i18n.h"
 #include "log.h"
 #include "manager.h"
@@ -126,6 +127,8 @@ std::string installedFor(const std::string& modId)
 
 bool targetFor(const std::string& modId, update::Target& t)
 {
+    // Upstream core packages do not carry this branch's Cubase 15 profile.
+    if (modId.empty() && hooks::host().cubase15) return false;
     if (modId.empty()) { t = { "core", "", update::kCoreRepo, coreVersion(), true }; return true; }
     const ModInfo* m = findMod(modId);
     if (!m || m->builtin || m->repo.empty() || m->uninstallPending) return false;
@@ -147,7 +150,8 @@ void recordAutoStaged(const std::string& id, const std::string& version)
 std::vector<update::Target> buildTargets()
 {
     std::vector<update::Target> t;
-    t.push_back({ "core", "", update::kCoreRepo, coreVersion(), true });
+    update::Target core;
+    if (targetFor("", core)) t.push_back(core);
     for (auto& m : mods()) {
         if (m.builtin || m.repo.empty() || m.uninstallPending) continue;     // an uninstalled mod is offered no update
         t.push_back({ "mod:" + m.id, m.id, m.repo, m.version, false });

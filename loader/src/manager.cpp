@@ -16,6 +16,7 @@
 #include "manager_zip.h"
 #include "mods.h"
 #include "modsettings.h"
+#include "modsettings_dialog.h"
 #include "notice.h"
 #include "pagehost.h"
 #include "product.h"
@@ -116,7 +117,8 @@ void paint(void*, CuCanvas c)
     k->icon({ kPad, 0, 22, kHeader }, style::iconGlyph("pluginIcon"), style::color(CU_COL_ACCENT), 16);
     k->text({ kPad + 26, 0, 200, kHeader }, "Cubays Mods", CU_FONT_TITLE, style::color(CU_COL_TEXT), CU_ALIGN_LEFT);
     std::string info = "Cubays " + std::string(coreVersion()) + "  ·  Cubase " + hooks::host().version +
-                       (cb::ready() ? "  ·  core internals OK" : "  ·  core internals missing: " + cb::missing());
+                       (hooks::host().cubase15 ? "  ·  preview" :
+                        cb::ready() ? "  ·  core internals OK" : "  ·  core internals missing: " + cb::missing());
     k->text({ kPad + 170, 0, std::max(0.f, w - 560), kHeader }, info.c_str(), CU_FONT_SMALL,
             cb::ready() ? style::color(CU_COL_TEXT_DIM) : style::color(CU_COL_WARNING), CU_ALIGN_LEFT);
 
@@ -397,7 +399,10 @@ void mouse(void*, CuCanvas c, const CuMouseEvent* e)
         if (!inside(bt.r, e->pos)) continue;
         if (bt.id >= BTN_GEAR) {
             std::string id = bt.mod;
-            postToUi([id] { settings::openAt(id); });     // a window opens: not from inside this canvas callback
+            postToUi([id] {
+                if (hooks::host().cubase15) modsettings::openDialog(id);
+                else settings::openAt(id);
+            });
             return;
         }
         if (bt.id >= BTN_RELOAD) {
@@ -538,6 +543,8 @@ constexpr const char* kTabId = "CubaysModsID";
 // Lower Zone only in this version: the Right Zone place is planned with its own layout (a stored "right" means Lower).
 uint32_t tabZone()
 {
+    // A preference inherited from 16 can hide the only settings entry on 15.
+    if (hooks::host().cubase15) return CU_ZONE_LOWER;
     uint32_t z = coreprefs::modsTabZone();
     return z ? CU_ZONE_LOWER : 0;
 }
@@ -551,6 +558,12 @@ void registerTab()
     d.title = L"Mods";
     d.priority = 1100;
     d.canvas = &g_cls;             // without the UI module, or style.json "nativeSettingsPage": false
+    // 15 accepts the native Settings page but leaves its contents blank.
+    // The loader's canvas is hosted directly by Cubase's IPlugView wrapper.
+    if (hooks::host().cubase15) {
+        zone::registerNativeIn(z, d, "cubays");
+        return;
+    }
     // Its own Cubase tab showing the same native page as Settings > Mods (its own controller, so its own search).
     zone::registerFactoryIn(z, d, [] { return style::nativeSettingsPage() ? settings::pageViewFor(pagehost::kZone) : nullptr; },
                             "cubays");

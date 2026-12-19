@@ -2,6 +2,10 @@
 
 [English](README.md) | 简体中文 | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
+> **本分支提供 Cubase 15.0.20.226 Windows x64 预览版。** 请先阅读[安装步骤和兼容性记录](docs/CUBASE-15.zh-CN.md)。
+> 15 版从工程窗口的 **下部区域 → Mods** 管理 mod。已实测 Insert Rack 和 Terminal 的部分功能。
+> 下文是上游 16 版说明，发布链接、设置入口、mod 清单及映射覆盖规则只适用于 16 版。
+
 > 译自英文版 f78506b，以英文版为准。
 
 Steinberg Cubase 16 的 mod 加载器。一个小组件驻留在 Cubase 进程内；mod 是你放进去的文件夹或 `.zip` 文件，Cubase 启动时加载它们。mod 可以向下部区域、右侧区域和左侧区域添加标签页，向检查器添加分区，还能添加快捷键、设置页等，全部用 Cubase 自己的颜色和图标绘制。

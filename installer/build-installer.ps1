@@ -1,4 +1,4 @@
-# Builds the Cubays setup (installer\out\Cubays-Setup-<version>.exe) from dist\ (run scripts\build.ps1 first).
+# Builds the Cubase 15 preview setup from dist\ (run scripts\build.ps1 first).
 #   build-installer.ps1 [-Iscc <path to ISCC.exe>] [-TestBuild] [-DistDir <folder>]
 # Needs Inno Setup 6 (https://jrsoftware.org/isinfo.php; `winget install JRSoftware.InnoSetup`). The compiler is found in
 # -Iscc, $env:ISCC, PATH or the usual install folders; it is not part of this repository.
@@ -24,4 +24,4 @@ $isArgs = @("/DAppVersion=$version", "/DDistDir=$dist", "/DOutDir=$out")
 if ($TestBuild) { $isArgs += "/DTestBuild"; }
 & $Iscc @isArgs (Join-Path $PSScriptRoot "cubays.iss")
 if ($LASTEXITCODE) { throw "ISCC failed ($LASTEXITCODE)" }
-Write-Host "Built $out\Cubays-Setup-$version$(if ($TestBuild) { '-test' }).exe"
+Write-Host "Built $out\Cubays-Setup-$version-cubase15-preview$(if ($TestBuild) { '-test' }).exe"

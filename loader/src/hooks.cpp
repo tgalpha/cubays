@@ -10,6 +10,7 @@
 #include <cubays/cubays.h>
 #include "minhook/src/hde/hde64.h"
 #include "hooks.h"
+#include "cubase15.h"
 #include "log.h"
 #include "runtime.h"
 #include "watchdog.h"
@@ -595,19 +596,18 @@ static std::string fileVersion(const std::wstring& path)
     return s;
 }
 
-bool init()
+void describeHost(uintptr_t base, const std::wstring& path)
 {
-    HMODULE exe = GetModuleHandleW(nullptr);
-    MODULEINFO mi{};
-    GetModuleInformation(GetCurrentProcess(), exe, &mi, sizeof mi);
-    g_img.base = (uintptr_t)exe;
-    g_img.size = mi.SizeOfImage;
-    wchar_t p[MAX_PATH]; GetModuleFileNameW(exe, p, MAX_PATH);
-    g_img.path = p;
-    g_img.version = fileVersion(p);
+    g_img = {};
+    g_code.clear();
+    g_img.base = base;
+    g_img.path = path;
+    g_img.version = fileVersion(path);
+    g_img.cubase15 = g_img.version == cubase15::version && cubase15::matchesFile(g_img.path);
 
-    auto dos = (IMAGE_DOS_HEADER*)exe;
+    auto dos = (const IMAGE_DOS_HEADER*)base;
     auto nt = (IMAGE_NT_HEADERS64*)(g_img.base + dos->e_lfanew);
+    g_img.size = nt->OptionalHeader.SizeOfImage;
     auto sec = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
         char name[9]{}; memcpy(name, sec->Name, 8);
@@ -616,8 +616,23 @@ bool init()
         if (!strcmp(name, ".text"))  { g_img.textBegin = b;  g_img.textEnd = e; }
         if (!strcmp(name, ".rdata")) { g_img.rdataBegin = b; g_img.rdataEnd = e; }
     }
+}
+
+bool init()
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    wchar_t p[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(exe, p, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
+    describeHost((uintptr_t)exe, p);
     CU_LOGI("host %s version %s base=%p size=%zx", narrow(g_img.path).c_str(), g_img.version.c_str(),
             (void*)g_img.base, g_img.size);
+    const wchar_t* name = wcsrchr(p, L'\\');
+    const bool named15 = _wcsicmp(name ? name + 1 : p, L"Cubase15.exe") == 0;
+    if ((named15 || g_img.version.starts_with("15.")) && !g_img.cubase15) {
+        CU_LOGE("Unsupported Cubase 15 image. Expected the fingerprint of %s. Cubays disabled.", cubase15::version);
+        return false;
+    }
 
     if (MH_Initialize() != MH_OK) { CU_LOGE("MH_Initialize failed"); return false; }
     g_mhInit = true;
@@ -817,6 +832,10 @@ uintptr_t rel32(uintptr_t insn, int opOffset, int insnLen)
 
 uintptr_t vtableOf(const char* rttiName, uint32_t colOffset)
 {
+    if (g_img.cubase15) {
+        auto t = cubase15::table(rttiName, colOffset);
+        return t ? g_img.base + t->rva : 0;
+    }
     // TypeDescriptor: { void* pVFTable; void* spare; char name[]; } lives in .data
     size_t nlen = strlen(rttiName);
     uintptr_t td = 0;
@@ -841,6 +860,13 @@ uintptr_t vtableOf(const char* rttiName, uint32_t colOffset)
 std::vector<uintptr_t> vtablesOf(const std::vector<std::pair<std::string, uint32_t>>& specs)
 {
     std::vector<uintptr_t> out(specs.size(), 0);
+    if (g_img.cubase15) {
+        for (size_t i = 0; i < specs.size(); ++i) {
+            auto t = cubase15::table(specs[i].first, specs[i].second);
+            if (t) out[i] = g_img.base + t->rva;
+        }
+        return out;
+    }
     // Pass 1: TypeDescriptor of each wanted name (name string sits 16 bytes into it).
     std::vector<uint32_t> tdRva(specs.size(), 0);
     const uint8_t* b = (const uint8_t*)g_img.base;
@@ -879,8 +905,16 @@ std::vector<uintptr_t> vtablesOf(const std::vector<std::string>& names)
 
 size_t vtableSlots(uintptr_t vt)
 {
+    size_t limit = 1024;
+    if (g_img.cubase15) {
+        // Adjacent tables in this build can look like one long sequence of
+        // code pointers. Only report lengths for known table starts.
+        auto t = cubase15::tableAt(vt - g_img.base);
+        if (!t) return 0;
+        limit = t->slots;
+    }
     size_t n = 0;
-    while (n < 1024) {
+    while (n < limit) {
         if (!isCodeAddr(*(const uintptr_t*)(vt + 8 * n))) break;
         ++n;
     }
@@ -898,6 +932,9 @@ std::string rttiNameOf(const void* obj)
 {
     uintptr_t vt = 0, col = 0;
     if (!obj || !safeCopy(obj, &vt, sizeof vt) || !vt) return {};
+    if (g_img.cubase15) {
+        if (auto t = cubase15::tableAt(vt - g_img.base)) return t->name;
+    }
     if (!safeCopy((const void*)(vt - 8), &col, sizeof col) || col < g_img.base || col >= g_img.base + g_img.size)
         return {};
     uint32_t c[6];

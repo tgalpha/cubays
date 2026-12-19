@@ -15,9 +15,12 @@ struct Image {
     uintptr_t rdataBegin = 0, rdataEnd = 0;
     std::wstring path;
     std::string  version;   // file version, e.g. "16.0.5.174"
+    bool cubase15 = false;  // exact executable fingerprint, not just the major version
 };
 
 const Image& host();
+// Parse an already mapped PE image without starting the hook engine.
+void describeHost(uintptr_t base, const std::wstring& path);
 bool init();
 void shutdown();
 

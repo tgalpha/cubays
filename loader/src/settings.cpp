@@ -499,6 +499,12 @@ void prepare() {}
 
 void start()
 {
+    if (hooks::host().cubase15) {
+        // The dialog controller is constructed inline in 15. The manager
+        // registers its own canvas independently of the Settings tree.
+        CU_LOGI("Cubase 15: Mods page in the zone tab only");
+        return;
+    }
     uintptr_t ctor = sym::get("SettingsDialogController::ctor");
     if (!ctor || !skinext::available() || !sym::get("UPlugView::create")) {
         CU_LOGW("settings: symbols missing - Mods category disabled");
@@ -558,7 +564,7 @@ void setPageProviderFor(const std::string& owner, int surface, PageCreateFn crea
     CU_LOGI("settings: %s page provided by %s", surface == pagehost::kZone ? "Mods zone tab" : "Mods", owner.c_str());
     // An open page shows the new build right away. A Mods zone tab built before there was a provider shows the canvas
     // page: it is registered again so Cubase builds it anew with the native page.
-    if (!pagehost::swapAll(surface, "UI module loaded") && surface == pagehost::kZone)
+    if (!hooks::host().cubase15 && !pagehost::swapAll(surface, "UI module loaded") && surface == pagehost::kZone)
         postToUi([] { manager::applyModsTabZone(); });
 }
 

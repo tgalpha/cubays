@@ -119,6 +119,9 @@ add_library(CubaysCore SHARED
   loader/src/keycmd.cpp
   loader/src/keycmd_logic.cpp
   loader/src/hooks.cpp
+  loader/src/cubase15.cpp
+  loader/src/modsettings_dialog.cpp
+  loader/res/modsettings_dialog.rc
   loader/src/symbols.cpp
   loader/src/symbols_logic.cpp
   loader/src/service.cpp
@@ -187,6 +190,22 @@ set_source_files_properties(loader/src/runtime.cpp PROPERTIES
 target_include_directories(CubaysCore PRIVATE loader/src loader/ui ${TP} ${VST3_PLUGINTERFACES_DIR})
 target_link_libraries(CubaysCore PRIVATE cubays_sdk minhook miniz
   d2d1 dwrite dwmapi windowscodecs version shlwapi shell32 comdlg32 ole32 user32 bcrypt winhttp)
+
+# Optional integration test. Requires a local Cubase executable, never runs it.
+add_executable(cubays_cubase15_selftest EXCLUDE_FROM_ALL
+  loader/selftest/cubase15_selftest.cpp $<TARGET_OBJECTS:CubaysCore>)
+target_include_directories(cubays_cubase15_selftest PRIVATE loader/src)
+target_link_libraries(cubays_cubase15_selftest PRIVATE $<TARGET_PROPERTY:CubaysCore,LINK_LIBRARIES>)
+target_link_options(cubays_cubase15_selftest PRIVATE /BASE:0x180000000)
+
+# Manual read-only SDK smoke test. Never stage it with the loader.
+add_library(cubays_cubase15_probe MODULE EXCLUDE_FROM_ALL loader/selftest/cubase15_probe.cpp)
+target_link_libraries(cubays_cubase15_probe PRIVATE cubays_sdk)
+add_custom_command(TARGET cubays_cubase15_probe POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/cubase15-probe
+  COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:cubays_cubase15_probe> ${CMAKE_CURRENT_BINARY_DIR}/cubase15-probe/
+  COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/loader/selftest/cubase15_probe.json
+          ${CMAKE_CURRENT_BINARY_DIR}/cubase15-probe/mod.json)
 
 # --- Settings UI module: runtime\ui\ui.dll, loaded like a mod (hot reload) -------
 # Everything that draws the Settings -> Mods page. Uses only the mod SDK plus the

@@ -2,6 +2,13 @@
 
 English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
+> **Cubase 15 preview for Windows x64.** This branch also supports the exact 15.0.20.226 executable
+> listed in the [compatibility report](docs/CUBASE-15.zh-CN.md) (Chinese). Build with
+> `scripts/build.ps1` and `installer/build-installer.ps1`. Use the preview installer from
+> `installer/out/` and manage mods under **Lower Zone → Mods**. Both hosts share one Cubays runtime.
+> Insert Rack and Terminal passed basic checks. Inspector sections, modulation, Edit History and
+> project data migration on Save As are unavailable. The instructions below describe upstream Cubase 16.
+
 A mod loader for Steinberg Cubase 16. One small component lives inside the Cubase process; mods are folders or `.zip`
 files you drop in, and Cubase loads them at start. Mods can add tabs to the Lower, Right and Left Zones, sections to the
 Inspector, key commands, settings pages and more, all drawn in Cubase's own colours and icons.

@@ -15,6 +15,8 @@
 #include "pluginterfaces/base/iupdatehandler.h"
 #include "com.h"
 #include "cubase.h"
+#include "cubase15.h"
+#include "update_logic.h"
 #include "hooks.h"
 #include "log.h"
 #include "symbols.h"
@@ -273,7 +275,10 @@ bool verifyLayout()
     constexpr size_t kModConn = std::size(kModConnSlotUses), kModPanel = std::size(kModPanelSlotUses);
     std::vector<std::pair<std::string, uint32_t>> specs;
     specs.reserve(kMain + kProject + kZone + 1 + kInspector + kTrackQc + kMod + kModLearn + kModConn + kModPanel);
-    for (auto& u : kSlotUses) specs.emplace_back(u.rtti, u.colOff);
+    for (auto& u : kSlotUses) {
+        const bool menu = !strcmp(u.rtti, ".?AVUMenu@Steinberg@@");
+        specs.emplace_back(u.rtti, menu ? sym::off("UMenu.itemsSubobj", u.colOff) : u.colOff);
+    }
     for (auto& u : kProjectSlotUses) specs.emplace_back(u.rtti, u.colOff);
     for (const char* n : kZoneViewRtti) specs.emplace_back(n, 0u);
     specs.emplace_back(kWin32PlugViewRtti, 0u);
@@ -362,6 +367,19 @@ bool verifyLayout()
 
     size_t checked = 0;
     std::string bad = checkSlotUses(kSlotUses, vts.data(), kMain, checked);
+    if (hooks::host().cubase15) {
+        // No RTTI delimiter between tables on 15. Check both boundaries
+        // before controllerCreate copies and substitutes the two tables.
+        constexpr auto name = ".?AVUValueContainer@Steinberg@@";
+        const auto primary = hooks::vtableOf(name);
+        const auto controller = hooks::vtableOf(name, 0x10);
+        const auto next = hooks::vtableOf(name, 0x18);
+        if (!primary || !controller || !next ||
+            primary + sizeof(void*) * hooks::vtableSlots(primary) != controller ||
+            controller + sizeof(void*) * hooks::vtableSlots(controller) != next ||
+            hooks::vtableSlots(controller) != size_t(O("UValueContainer.icontrollerSlots")))
+            bad += " UValueContainer table boundaries";
+    }
     g_layout = bad.empty() ? 1 : 0;
     g_layoutWhy = bad;
     if (bad.empty()) CU_LOGI("layout check: %zu vtable slot uses verified", checked);
@@ -490,8 +508,10 @@ bool skinHasTemplate(const char* name)
     auto f = sym::fn<void* (__fastcall*)(void*, const char*)>("UIDescription::findTemplate");
     void* w = uiWizard();
     if (!f || !w) return false;
-    void* impl = at(w, 0x10);
-    void* desc = impl ? at(impl, 0x40) : nullptr;
+    // 15's UIWizard::createView passes wizard->description directly. In
+    // 16 the pointer lives inside a separate implementation object.
+    void* desc = at(w, 0x10);
+    if (desc && !hooks::host().cubase15) desc = at(desc, 0x40);
     return desc && f(desc, name) != nullptr;
 }
 
@@ -591,6 +611,13 @@ bool colOffsetOf(const void* obj, uint32_t& off)
 {
     const auto& img = hooks::host();
     uintptr_t vt = 0, col = 0;
+    if (img.cubase15) {
+        if (!hooks::safeCopy(obj, &vt, sizeof vt)) return false;
+        auto t = cubase15::tableAt(vt - img.base);
+        if (!t) return false;
+        off = t->subobject;
+        return true;
+    }
     uint32_t c[6];
     if (!hooks::safeCopy(obj, &vt, sizeof vt) || !vt || !hooks::safeCopy((const void*)(vt - 8), &col, sizeof col) ||
         col < img.base || col >= img.base + img.size || !hooks::safeCopy((const void*)col, c, sizeof c) || c[0] != 1)
@@ -1060,16 +1087,28 @@ bool walkVerified()
     if (g_walkVerified >= 0) return g_walkVerified == 1;
     g_walkVerified = 0;
     uintptr_t fn = sym::trusted() ? sym::get("Tracks::collectSelected") : 0;
-    uint8_t code[sizeof kCollectSelected];
-    if (!fn || !hooks::safeCopy((const void*)fn, code, sizeof code)) {
+    // The 15 loop has different register allocation and stack slots. Check
+    // all bytes through the iterator delete, including its fixed relative call.
+    constexpr size_t kWalk15Bytes = 0x116;
+    uint8_t code[std::max(sizeof kCollectSelected, kWalk15Bytes)];
+    const bool is15 = hooks::host().cubase15;
+    if (!fn || !hooks::safeCopy((const void*)fn, code, is15 ? kWalk15Bytes : sizeof kCollectSelected)) {
         CU_LOGW("tracks: Tracks::collectSelected not resolved: no track list this session");
         return false;
     }
-    for (size_t i = 0; i < sizeof code; ++i) {
-        if (i >= kCollectRel && i < kCollectRel + 4) continue;
-        if (code[i] != kCollectSelected[i]) {
-            CU_LOGW("tracks: Tracks::collectSelected differs from the verified code at +0x%zx: no track list this session", i);
+    if (is15) {
+        std::string_view walk(reinterpret_cast<const char*>(code), kWalk15Bytes);
+        if (update::sha256Hex(walk) != "b2a5cefbb0a74281d03d4ba2c9fc23092d76e5a7db3287282446e9869163aa9e") {
+            CU_LOGW("tracks: unexpected Cubase 15 selection loop");
             return false;
+        }
+    } else {
+        for (size_t i = 0; i < sizeof kCollectSelected; ++i) {
+            if (i >= kCollectRel && i < kCollectRel + 4) continue;
+            if (code[i] != kCollectSelected[i]) {
+                CU_LOGW("tracks: Tracks::collectSelected differs from the verified code at +0x%zx: no track list this session", i);
+                return false;
+            }
         }
     }
     if (O("MTrackEvent.vslot.isSelected") != 0x140 / 8 || O("MTrackEvent.track") <= 0) {
@@ -2425,16 +2464,27 @@ void* controllerCreate(const ControllerHooks& hooks)
     auto ctor = sym::fn<void(__fastcall*)(void*)>("UValueContainer::ctor");
     if (!ctor) return nullptr;
     const int size = O("UValueContainer.size");
+    const int np = O("UValueContainer.primarySlots"), ni = O("UValueContainer.icontrollerSlots");
+    const int sv = O("FController.vslot.onValueChanged"), sc = O("IController.vslot.checkCondition");
+    if (size < 0x20 || np <= 4 || ni <= 0 || size_t(np) > std::size(g_vtPrimary) ||
+        size_t(ni) > std::size(g_vtICtrl) || sv < 0 || sv >= np || sc < 0 || sc >= ni)
+        return nullptr;
     // Cubase deletes through its own scalar deleting dtor -> operator delete -> ucrt free.
     // We use the same ucrt heap (/MD), so plain operator new is compatible.
     char* mem = static_cast<char*>(::operator new(size + sizeof(ControllerHooks)));
     memset(mem, 0, size + sizeof(ControllerHooks));
     ctor(mem);
+    if (hooks::host().cubase15 &&
+        (*(uintptr_t*)mem != hooks::vtableOf(".?AVUValueContainer@Steinberg@@") ||
+         *(uintptr_t*)(mem + 0x10) != hooks::vtableOf(".?AVUValueContainer@Steinberg@@", 0x10) ||
+         *(uintptr_t*)(mem + 0x18) != hooks::vtableOf(".?AVUValueContainer@Steinberg@@", 0x18))) {
+        CU_LOGE("controller: unexpected Cubase 15 constructor layout");
+        controllerRelease(mem);
+        return nullptr;
+    }
     std::call_once(g_vtOnce, [&] {
-        int np = O("UValueContainer.primarySlots"), ni = O("UValueContainer.icontrollerSlots");
         memcpy(g_vtPrimary, *(void***)mem, np * sizeof(void*));
         memcpy(g_vtICtrl, *(void***)(mem + 0x10), ni * sizeof(void*));
-        int sv = O("FController.vslot.onValueChanged"), sc = O("IController.vslot.checkCondition");
         g_origOnValue = (OnValueFn)g_vtPrimary[sv]; g_vtPrimary[sv] = (void*)&ovOnValue;
         g_origDtor = (DtorFn)g_vtPrimary[4];        g_vtPrimary[4] = (void*)&ovDtor;
         g_origCond = (CondFn)g_vtICtrl[sc];         g_vtICtrl[sc] = (void*)&ovCond;

@@ -3,6 +3,7 @@
 #include <map>
 #include <sstream>
 #include "hooks.h"
+#include "cubase15.h"
 #include "json.h"
 #include "log.h"
 #include "symbols.h"
@@ -1299,20 +1300,32 @@ uintptr_t resolveOne(const std::string& name, const Def& d, bool exactBuild)
 
 bool load()
 {
-    g_map = builtin16_0_5();
     const auto& img = hooks::host();
+    // Several 16 signatures have unique but unrelated hits on 15 (notably
+    // Tracks::collectSelected). Never seed a 15 profile with those signatures.
+    g_resolved.clear();
+    if (img.version.starts_with("15.") && !img.cubase15) {
+        g_map = {};
+        g_trusted = false;
+        g_trustNote = "Unsupported Cubase 15 executable fingerprint";
+        return false;
+    }
+    g_map = img.cubase15 ? cubase15::profile() : builtin16_0_5();
     std::string ver = img.version;                 // e.g. 16.0.5.174
     // maps\16.0.5.json style override, also maps\<full version>.json
-    std::wstring dir = dataDir() + L"\\maps";
-    CreateDirectoryW(dir.c_str(), nullptr);
     std::string mm;                                 // "16.0.5" from "16.0.5.174"
     {
         unsigned a = 0, b = 0, c = 0;
         sscanf_s(ver.c_str(), "%u.%u.%u", &a, &b, &c);
         mm = std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(c);
     }
-    mergeJson(dir + L"\\" + widen(mm) + L".json");
-    mergeJson(dir + L"\\" + widen(ver) + L".json");
+    // The 15 profile and its adjacent vtable boundaries must change together.
+    if (!img.cubase15) {
+        std::wstring dir = dataDir() + L"\\maps";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        mergeJson(dir + L"\\" + widen(mm) + L".json");
+        mergeJson(dir + L"\\" + widen(ver) + L".json");
+    }
 
     // A map is for one build: "16.0.5" (any 16.0.5.x) or a pinned "16.0.5.174".
     bool exact = (mm == g_map.build || ver == g_map.build);
