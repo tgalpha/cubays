@@ -1,4 +1,4 @@
-# Cubays MCP 0.1.2
+# Cubays MCP 0.2.0
 
 Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
@@ -6,7 +6,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 1. 退出 Cubase，运行本分支新构建的 `installer/out/Cubays-Setup-1.0.0-cubase15-preview.exe`。
    旧预览版没有 `cubays.daw` 服务，无法发送走带和 MIDI 命令。15 和 16 共用这一套 Cubays 运行库。
-2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.1.2.zip`。
+2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.2.0.zip`。
    也可在 Cubase 关闭时将压缩包直接解压到 `%APPDATA%\Cubays\mods`，使 `cubays-mcp\mod.json` 位于其下。
 3. 打开 **下部区域 → Mods → Cubays MCP 齿轮**。在编辑权限开关下方滚动阅读 **MCP 配置教程**。
    首次安装按教程准备独立 Python 环境并运行 `configure.py`，关掉设置窗口再打开。
@@ -43,6 +43,9 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 | `set_parameter` | 再提供 `index`、`param_id` 和 0 到 1 的 `normalized`。返回即时读取值，写自动化开启时可能记录改动 |
 | `set_bypass` | 修改 `bypassed`，待宿主刷新后用 `list_inserts` 核实 |
 | `transport` | `play`、`stop`、`record`、`toggle_cycle`、`return_to_zero`、`previous_bar`、`next_bar`、`left_locator`、`right_locator` |
+| `midi_list_parts` | 列出指定 MIDI 或乐器轨上的已有片段，返回片段 ID、工程起点、长度和事件总数 |
+| `midi_read_notes` | 直接读取片段内的音符，返回相对起点、时长、音高、力度和通道 |
+| `midi_insert_notes` | 在已有片段中追加 1 至 64 个音符，按批次提交一次原生编辑命令，写后读回核对 |
 | `midi_edit_selection` | 选中一条 MIDI 或乐器轨和待编辑片段，指定 `track_id` 和 `transpose_up`、`transpose_down`、`quantize`、`quantize_lengths`、`legato` 或 `fixed_lengths` |
 | `midi_snapshot` | 让 Cubase 写出当前工程 MIDI，复制到交换目录，返回文件名、轨道名及每拍 tick 数 |
 | `midi_files` | 列出交换目录和可用 MIDI 文件 |
@@ -55,7 +58,40 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 轨道和效果器 ID 仅在当前工程会话内有效。切换工程、替换效果器后请重新列举。
 索引从 0 开始。宿主列表使用 `offset`、`limit` 分页，每次最多 64 项。
 
-## MIDI 示例
+## 直接写入工程中的 MIDI 片段
+
+0.2.0 提供 16 个工具。升级后若客户端仍显示 13 个工具，请重启客户端的 Cubays MCP 服务并刷新工具列表。
+以下流程完全在 Cubase 中完成，不生成、导出或导入 MIDI 文件。
+
+1. 停止走带，单选目标 MIDI 或乐器轨。需要一个已有的普通 MIDI 片段，可以是空片段。
+2. 调用 `list_tracks` 取得 `track_id`，再调用 `midi_list_parts`。按位置和长度确认目标片段。
+   `event_count` 包含弯音、控制器等事件。调用 `midi_read_notes` 可单独查看音符。
+3. 确保目标的 `simple_part` 和 `sole_track_selected` 均为 true，且已允许编辑。
+   用实际 ID 调用 `midi_insert_notes`，例如在片段开头连续加入 3 个八分音符。
+
+```json
+{
+  "track_id": "<list_tracks 返回的 ID>",
+  "part_id": "<midi_list_parts 返回的 ID>",
+  "notes": [
+    {"tick": 0, "duration": 240, "pitch": 60, "velocity": 88},
+    {"tick": 240, "duration": 240, "pitch": 64, "velocity": 96},
+    {"tick": 480, "duration": 240, "pitch": 67, "velocity": 104}
+  ]
+}
+```
+
+每个四分音符 480 tick，位置相对片段原点，支持小数 tick，最短时长 1 tick。
+`pitch` 取 0 至 127，`velocity` 取 1 至 127，`channel` 取 1 至 16，默认 1。
+保留既有事件。超出片段或与同通道同音高音符重叠时整批拒绝。
+成功时返回 `inserted` 和 `verified`。若连接中断或核对失败，请先用 `midi_read_notes` 检查，避免重复写入。
+在 Cubase 编辑菜单中可检查 `Cubays MIDI notes` 撤销项。该操作不会保存工程。
+
+仅支持 15.0.20.226 的音乐时间基准，使用了该版本的内部接口，建议先在副本上测试。
+共享、起点偏移或带不支持标记的片段不能写入。移动或调整片段长度、切换工程、重载后请重新获取 ID。
+目前不提供创建片段、删除或替换单个已有音符的接口。
+
+## MIDI 文件交换示例
 
 默认交换目录为 `%USERPROFILE%\Documents\Cubays MIDI`，可在客户端设置环境变量 `CUBAYS_MIDI_DIR` 改为专用目录。
 仅接受目录中的文件名，支持 8 MiB 以内、使用每拍 tick 计时的标准 MIDI 0/1 格式。
@@ -81,7 +117,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 - 传入 `source` 和 `track_index` 可以复制并修改已有文件。传入的数组替换这一轨该类事件的全集，空数组清空，省略则保留。
   同通道同音高重叠的写入会被拒绝。新文件未自动写回工程，调用 `midi_dialog({"action":"import"})` 或将文件拖到目标轨道。
-  此版本没有直接按音符 ID 修改任意工程片段的接口。
+  如需直接往已有片段加入音符，使用上面的 `midi_insert_notes`。
 
 ## 构建和实测
 

@@ -224,7 +224,7 @@ set_target_properties(cubays_ui PROPERTIES OUTPUT_NAME "ui")
 cu_no_build_paths(minhook miniz CubaysCore cubays_ui)
 
 # Separately packaged mod, never installed or enabled by the core installer.
-add_library(cubays_mcp MODULE EXCLUDE_FROM_ALL mods/mcp/mod.cpp loader/src/json.cpp)
+add_library(cubays_mcp MODULE EXCLUDE_FROM_ALL mods/mcp/mod.cpp mods/mcp/live_midi.cpp loader/src/json.cpp)
 target_include_directories(cubays_mcp PRIVATE loader/src)
 target_link_libraries(cubays_mcp PRIVATE cubays_sdk advapi32 user32)
 cu_no_build_paths(cubays_mcp)

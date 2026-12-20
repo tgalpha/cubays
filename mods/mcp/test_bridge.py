@@ -40,7 +40,7 @@ async def verify(edits, folder):
         async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
             await client.initialize()
             tools = (await client.list_tools()).tools
-            assert len(tools) == 13
+            assert len(tools) == 16
 
             async def call(tool, fail=False, **kw):
                 result = await client.call_tool(tool, kw)
@@ -52,6 +52,30 @@ async def verify(edits, folder):
             tr = (await call("list_tracks"))["items"][0]
             assert tr["name"] == '钢琴 "1"' and tr["selected"] and tr["type"] == "instrument"
             tid = tr["track_id"]
+            part = (await call("midi_list_parts", track_id=tid))["items"][0]
+            assert part["ppq"] == 480 and part["duration"] == 1920 and part["event_count"] == 1
+            clip = dict(track_id=tid, part_id=part["part_id"])
+            assert (await call("midi_read_notes", **clip))["total"] == 0
+            chord = [dict(tick=0, duration=120.5, pitch=p, velocity=v, channel=2)
+                     for p, v in [(60, 1), (64, 64), (67, 127)]]
+            for invalid in [[], chord * 2, [*chord, dict(chord[0], tick=1900)],
+                            [dict(chord[0], velocity=0)], [dict(chord[0], channel=17)], chord * 22]:
+                await call("midi_insert_notes", True, **clip, notes=invalid)
+            await call("midi_insert_notes", True, track_id=tid, part_id="stale", notes=chord)
+            if edits:
+                for mode in (b"s", b"m", b"u"):
+                    expect(b"changed", mode)
+                    await call("midi_insert_notes", True, **clip, notes=chord)
+                expect(b"changed", b"n")
+                assert (await call("midi_read_notes", **clip))["total"] == 0
+            result = await call("midi_insert_notes", not edits, **clip, notes=chord)
+            if edits:
+                assert result["verified"] and result["inserted"] == 3
+                await call("midi_insert_notes", True, **clip, notes=chord)
+                assert (await call("midi_read_notes", **clip, offset=1, limit=1))["items"] == chord[1:2]
+            assert (await call("midi_read_notes", **clip))["items"] == (chord if edits else [])
+            assert (await call("midi_list_parts", track_id=tid))["items"][0]["event_count"] == (4 if edits else 1)
+            assert (await call("midi_files"))["files"] == []
             slots = (await call("list_inserts", track_id=tid))["items"]
             assert len(slots) == 2 and slots[1]["insert_id"] is None
             target = dict(track_id=tid, slot=0, insert_id=slots[0]["insert_id"])
@@ -112,6 +136,9 @@ async def verify(edits, folder):
                 assert status["allow_edits"] == edits and status["daw_service"]
                 instances.add(status["instance_id"])
             assert len(instances) == 11
+            refreshed = (await call("list_tracks"))["items"][0]["track_id"]
+            await call("midi_list_parts", track_id=refreshed)
+            await call("midi_read_notes", True, track_id=refreshed, part_id=clip["part_id"])
             if edits:
                 with patch.object(server, "PIPE", pipe):
                     previous = server.call("snapshot_prepare")

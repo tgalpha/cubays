@@ -1,6 +1,7 @@
 // Integration fixture. Load the actual DLL and drive its UI queue without Cubase.
 #include <windows.h>
 #include <cubays/service_daw.h>
+#include "live_midi.h"
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -15,6 +16,49 @@ CuEventFn eventFn;
 void* eventData;
 
 void require(bool ok) { if (!ok) ExitProcess(42); }
+
+// A one-track project in the 15.0.20.226 layout. Exercise the real list
+// walkers, validation and readback. Only native command submission is mocked.
+struct Block {
+    char data[0x120]{};
+    template<class T> void set(int offset, T value) { std::memcpy(data + offset, &value, sizeof value); }
+    void table(int offset, int rva) { set(offset, reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + rva); }
+};
+Block project, root, collection, link, node, entries, entry, event, midiTrack, list, clip, part, cc, notes[128];
+Block* active = &project;
+int noteCount;
+void prepareMidi()
+{
+    project.table(0, 0x61dd530); project.set(0xf8, &root);
+    root.table(0, 0x61cf770); root.set(0x90, &collection);
+    collection.table(0, 0x62c6090); collection.table(0x18, 0x5ed5788);
+    collection.set(0x28, 1); collection.set(0x30, &link); link.set(8, &node);
+    node.table(0, 0x62c5e88); node.table(0x10, 0x658c5a8);
+    node.set(0x2c, 1); node.set(0x30, &entries); entries.set(0, &entry);
+    entry.set(0x50, &event); event.table(0, 0x5fb6920); event.set(0x30, 1);
+    event.set(0x50, &midiTrack); midiTrack.table(0, 0x607ad80);
+    event.set(0x58, &list); list.table(0, 0x61ce490); list.table(0x98, 0x5f3fdd8);
+    list.set(0xa8, 1); list.set(0xb0, &clip); clip.table(0, 0x5f368d0);
+    clip.set(0x48, 3840.0); clip.set(0x50, 1920.0); clip.set(0x58, &part);
+    part.table(0, 0x5f36dd8); part.set(0x30, &root); part.set(0x68, 1);
+    part.table(0x98, 0x5f3fdd8); part.set(0xa8, 1); part.set(0xb0, &cc);
+    cc.table(0, 0x5f345a8);
+}
+bool submit(const live::Note* batch, int count)
+{
+    require(edits && noteCount + count <= int(std::size(notes)));
+    for (int i = 0; i < count; ++i) {
+        auto& n = batch[i];
+        auto& obj = notes[noteCount];
+        (noteCount ? notes[noteCount-1] : cc).set(0x10, &obj);
+        obj.table(0, 0x5f32868); obj.set(0x58, n.tick); obj.set(0xb8, n.duration);
+        obj.set(0x62, short(n.pitch)); obj.set(0x60, static_cast<unsigned char>(n.channel - 1));
+        obj.set(0x68, n.velocity <= 64 ? n.velocity / 128.0 : .5 + (n.velocity - 64) / 126.0);
+        ++noteCount;
+    }
+    part.set(0xa8, noteCount + 1);
+    return true;
+}
 int run(const char* action)
 {
     if (!std::strcmp(action, "midi_snapshot")) {
@@ -32,6 +76,12 @@ int main(int argc, char** argv)
     h.apiVersion = CUBAYS_API_VERSION;
     h.structSize = sizeof h;
     h.hostVersion = "test";
+    prepareMidi();
+    h.resolve = [](const char* key) -> void* {
+        if (!std::strcmp(key, "gProject")) return &active;
+        if (!std::strcmp(key, "test.insert")) return reinterpret_cast<void*>(&submit);
+        return nullptr;
+    };
     h.projectDir = [](char* buf, int n) {
         wchar_t cwd[4096]{};
         DWORD length = GetCurrentDirectoryW(DWORD(std::size(cwd)), cwd);
@@ -100,6 +150,13 @@ int main(int argc, char** argv)
                 char cmd;
                 if (!ReadFile(input, &cmd, 1, &bytes, nullptr) || !bytes || cmd == 'e') break;
                 if (cmd == 'r') reload = true;
+                else if (cmd == 's' || cmd == 'm' || cmd == 'u' || cmd == 'n') {
+                    part.set(0x68, cmd == 's' ? 2 : 1); // shared part
+                    clip.set(0x48, cmd == 'm' ? 4800.0 : 3840.0); // moved since listing
+                    event.set(0x30, cmd == 'u' ? 0 : 1); // SDK selection out of date
+                    std::puts("changed");
+                    std::fflush(stdout);
+                }
                 else {
                     require(cmd == 'q');
                     dropNext = true;

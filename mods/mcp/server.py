@@ -21,7 +21,7 @@ import win32file
 import win32pipe
 import winerror
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 import midi_files as midi
 
@@ -36,7 +36,7 @@ Transport = Literal["play", "stop", "record", "toggle_cycle", "return_to_zero", 
 Selection = Literal["quantize", "quantize_lengths", "transpose_up", "transpose_down", "legato", "fixed_lengths"]
 
 
-_READS = {"status", "tracks", "inserts", "parameters", "snapshot_prepare"}
+_READS = {"status", "tracks", "inserts", "parameters", "snapshot_prepare", "parts", "notes"}
 _TRANSIENT = {winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PIPE_BUSY, winerror.ERROR_BROKEN_PIPE,
               winerror.ERROR_NO_DATA, winerror.ERROR_PIPE_NOT_CONNECTED}
 
@@ -130,6 +130,41 @@ def transport(action: Transport) -> dict[str, object]:
 
 
 @mcp.tool()
+def midi_list_parts(track_id: str, offset: Offset = 0, limit: Limit = 32) -> dict[str, object]:
+    """List existing live MIDI parts on a MIDI/instrument track, ordered by position. 480 PPQ.
+    Use part_id with midi_read_notes or midi_insert_notes. event_count includes non-note events.
+    Refresh IDs after changing project, reloading the mod, moving or resizing the part."""
+    return call("parts", **locals())
+
+
+@mcp.tool()
+def midi_read_notes(track_id: str, part_id: str, offset: Offset = 0, limit: Limit = 64) -> dict[str, object]:
+    """Read notes directly from a Cubase part. Tick and duration use 480 PPQ, relative to the
+    original part origin, including hidden notes in trimmed parts. Channels 1..16. No file access."""
+    return call("notes", **locals())
+
+
+class LiveNote(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    tick: Annotated[float, Field(ge=0)]
+    duration: Annotated[float, Field(ge=1)]
+    pitch: midi.Byte
+    velocity: Annotated[int, Field(ge=1, le=127)]
+    channel: midi.Channel = 1
+
+
+@mcp.tool()
+def midi_insert_notes(track_id: str, part_id: str,
+                      notes: Annotated[list[LiveNote], Field(min_length=1, max_length=64)]) -> dict[str, object]:
+    """Insert notes IN PLACE in a live Cubase MIDI part, preserving existing events. No MIDI file.
+    Stop playback, select only the target MIDI/instrument track and use midi_list_parts to find a
+    simple unshared part. 480 ticks per quarter, tick 0 = part start. No overlap at same pitch/channel.
+    Requires editing permission. Each batch is one undo command. Check midi_read_notes on failure."""
+    return call("insert_notes", track_id=track_id, part_id=part_id,
+                notes=[n.model_dump() for n in notes])
+
+
+@mcp.tool()
 def midi_edit_selection(track_id: str, action: Selection) -> dict[str, object]:
     """Edit Cubase's CURRENT editor selection. Select only the target MIDI track. Editor focus controls scope."""
     return call("selection", track_id=track_id, action=action)
@@ -203,7 +238,7 @@ def midi_files() -> dict[str, object]:
 @mcp.tool()
 def midi_read(file: str, track_index: Offset = 0, offset: Offset = 0,
               limit: Annotated[int, Field(ge=1, le=512)] = 100) -> dict[str, object]:
-    """Read an exported SMF track. Notes and CCs are paged separately at the same offset. Ticks, channels 1..16."""
+    """Read an exported SMF track. Use midi_read_notes for live Cubase notes. Notes and CCs are paged separately."""
     return midi.read(file, track_index, offset, limit)
 
 
@@ -213,7 +248,7 @@ def midi_write(output: str, source: str | None = None, track_index: Offset = 0,
                ppq: Annotated[int, Field(ge=1, le=32767)] = 480,
                notes: Annotated[list[midi.Note], Field(max_length=8192)] | None = None,
                controls: Annotated[list[midi.Controller], Field(max_length=8192)] | None = None) -> dict[str, object]:
-    """Create a NEW .mid in the exchange folder, optionally copying source. Each supplied list replaces
+    """For in-place Cubase edits use midi_insert_notes. This tool creates a NEW .mid file. Each supplied list replaces
     that entire event type on one track. Omit to preserve, [] clears. Use all pages. No live project edits.
     track_name and ppq apply to new files. Channels 1..16. Use midi_dialog to import afterwards."""
     return midi.write(output, source, track_index, track_name, ppq, notes, controls)

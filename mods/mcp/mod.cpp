@@ -3,6 +3,7 @@
 #include <sddl.h>
 #include <cubays/service_daw.h>
 #include "json.h"
+#include "live_midi.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -53,6 +54,7 @@ uint32_t indexOf(const Value& args, const char* key, uint32_t max = INT_MAX)
 // outstanding edit requests. Never target the first track matching a name.
 std::map<CuTrack, string> tracks;
 std::map<CuInsert, string> inserts;
+std::map<decltype(live::Part{}.identity()), string> parts;
 string instanceId, project;
 uint64_t serial;
 string nextId() { return instanceId + "-" + to_string(++serial); }
@@ -64,7 +66,7 @@ template<class T> string token(std::map<T, string>& ids, T key)
 }
 void projectChanged(void*, CuEvent event)
 {
-    if (event == CU_EVENT_PROJECT_CHANGED) { tracks.clear(); inserts.clear(); project = nextId(); }
+    if (event == CU_EVENT_PROJECT_CHANGED) { tracks.clear(); inserts.clear(); parts.clear(); project = nextId(); }
 }
 bool editing() { return host->settingGetBool(host, "allowEdits", 0) == 1; }
 void requireEdit()
@@ -127,6 +129,50 @@ string param(CuInsert fx, int index, const CuParamInfo& info)
         ",\"steps\":" + to_string(info.stepCount) + ",\"read_only\":" + boolean(info.flags & 2) + "}";
 }
 
+string liveMidi(const Value& a, const std::vector<CuTrack>& list, CuTrack t)
+{
+    auto op = a["op"].str();
+    CuTrackInfo info{sizeof(CuTrackInfo)};
+    if (!host->trackInfo(t, &info)) throw Error("Track list changed");
+    if (op == "insert_notes") {
+        requireEdit();
+        if (!(info.flags & CU_TRACK_SELECTED)) throw Error("Select the target track in Cubase");
+    }
+    int index = int(std::find(list.begin(), list.end(), t) - list.begin());
+    auto current = live::parts(host, index, int(list.size()), info.type);
+    if (op == "parts") return page(a, int(current.size()), [&](int i) {
+        const auto& p = current[i];
+        return "{\"part_id\":" + quote(token(parts, p.identity())) +
+            ",\"start_tick\":" + number(p.start) + ",\"duration\":" + number(p.length) +
+            ",\"offset\":" + number(p.offset) + ",\"ppq\":480,\"event_count\":" + to_string(p.events) +
+            ",\"simple_part\":" + boolean(p.writable) + ",\"sole_track_selected\":" + boolean(p.selected) + "}";
+    });
+    for (const auto& p : current) {
+        auto it = parts.find(p.identity());
+        if (it == parts.end() || it->second != a["part_id"].str()) continue;
+        if (op == "notes") {
+            auto content = live::notes(host, p);
+            return page(a, int(content.size()), [&](int i) {
+                const auto& n = content[i];
+                return "{\"tick\":" + number(n.tick) + ",\"duration\":" + number(n.duration) +
+                    ",\"pitch\":" + to_string(n.pitch) + ",\"velocity\":" + to_string(n.velocity) +
+                    ",\"channel\":" + to_string(n.channel) + "}";
+            });
+        }
+        const auto& input = a["notes"];
+        if (input.kind != Value::Arr || !input.size() || input.size() > 64) throw Error("Expected 1 to 64 notes");
+        std::vector<live::Note> batch;
+        for (const auto& n : input.a) {
+            int channel = indexOf(n, "channel", 16), velocity = indexOf(n, "velocity", 127);
+            if (!channel || !velocity) throw Error("Channel and velocity must be positive");
+            batch.push_back({n["tick"].num(-1), n["duration"].num(-1), int(indexOf(n, "pitch", 127)), velocity, channel});
+        }
+        live::insert(host, p, batch);
+        return "{\"inserted\":" + to_string(batch.size()) + ",\"verified\":true,\"part_id\":" + quote(a["part_id"].str()) + "}";
+    }
+    throw Error("Stale or mismatched part_id, refresh MIDI parts");
+}
+
 string execute(const Value& a)
 {
     const auto op = a["op"].str();
@@ -180,6 +226,7 @@ string execute(const Value& a)
         if (it != tracks.end() && it->second == a["track_id"].str()) { t = candidate; break; }
     }
     if (!t) throw Error("Stale track_id, refresh tracks");
+    if (op == "parts" || op == "notes" || op == "insert_notes") return liveMidi(a, list, t);
     if (op == "selection") {
         requireEdit();
         CuTrackInfo info{sizeof(CuTrackInfo)};
@@ -359,6 +406,7 @@ void stop()
     subscription = 0;
     tracks.clear();
     inserts.clear();
+    parts.clear();
     host = nullptr;
     daw = nullptr;
 }
