@@ -1,7 +1,7 @@
 {
   "id": "cubays-mcp",
   "name": "Cubays MCP",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": {
     "en": "Local MCP bridge for tracks, transport, MIDI and insert parameters. Editing is disabled by default.",
     "zh": "本机 MCP 接口，提供轨道、走带、MIDI 和插入效果控制。默认仅读。"
@@ -13,8 +13,8 @@
     "key": "allowEdits", "type": "bool", "default": false,
     "label": {"en": "Allow control and editing", "zh": "允许控制和编辑"},
     "hint": {
-      "en": "Allow local programs running as your Windows user to control transport, edit the selection, open MIDI dialogs and change effects. Automation may be written.",
-      "zh": "允许同一 Windows 用户的本地程序操作走带、修改选区、打开 MIDI 导入导出窗口并修改效果器。自动化写入开启时可能记录参数变化。"
+      "en": "MCP setup guide  ·  Scroll for steps\r\nConnect over stdio. Keep editing off to read tracks and inserts.\r\n\r\n1. Open %APPDATA%\\Cubays\\mods\\cubays-mcp in PowerShell. With Python 3.11 installed, run these commands one at a time.\r\n\r\npython -m venv \"$env:LOCALAPPDATA\\Cubays\\mcp-env\"\r\n& \"$env:LOCALAPPDATA\\Cubays\\mcp-env\\Scripts\\python.exe\" -m pip install -r requirements.txt\r\n& \"$env:LOCALAPPDATA\\Cubays\\mcp-env\\Scripts\\python.exe\" configure.py\r\n\r\n2. Reopen this window for ready-to-copy Codex TOML and MCP JSON. Set command to the environment's python.exe and pass the full path to server.py as its only argument. No URL or port is needed.\r\n\r\n3. Restart the client while Cubase is running. Call cubase_status, then list_tracks in an open project. If offline, check that Cubays MCP is enabled in Mods.\r\n\r\nOnly enable editing for trusted local programs. Programs under your Windows account can then control transport, edit MIDI and change effects. Automation may be written.",
+      "zh": "MCP 配置教程  ·  向下滚动查看步骤\r\n连接方式选 stdio，无需填写网址或端口。只读轨道和效果器时，保持上方开关关闭即可。\r\n\r\n1. 准备 Python 3.11。在下列文件夹打开 PowerShell，依次执行三条命令。\r\n%APPDATA%\\Cubays\\mods\\cubays-mcp\r\n\r\npython -m venv \"$env:LOCALAPPDATA\\Cubays\\mcp-env\"\r\n& \"$env:LOCALAPPDATA\\Cubays\\mcp-env\\Scripts\\python.exe\" -m pip install -r requirements.txt\r\n& \"$env:LOCALAPPDATA\\Cubays\\mcp-env\\Scripts\\python.exe\" configure.py\r\n\r\n2. 重新打开本窗口，即可复制本机 Codex TOML 或通用 MCP JSON。手动填写时，command 为环境中的 python.exe，args 只放 server.py 的完整路径。\r\n\r\n3. 保持 Cubase 运行，重启客户端。调用 cubase_status 查看连接，打开工程后调用 list_tracks。若离线，请确认 Mods 中已启用 Cubays MCP。\r\n\r\n仅在信任本机程序时开启编辑。开启后，同一 Windows 账号下的程序能控制走带、编辑 MIDI 和修改效果器，可能写入自动化。"
     }
   }]
 }

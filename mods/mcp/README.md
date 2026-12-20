@@ -1,4 +1,4 @@
-# Cubays MCP 0.1.0
+# Cubays MCP 0.1.1
 
 Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
@@ -6,11 +6,12 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 1. 退出 Cubase，运行本分支新构建的 `installer/out/Cubays-Setup-1.0.0-cubase15-preview.exe`。
    旧预览版没有 `cubays.daw` 服务，无法发送走带和 MIDI 命令。15 和 16 共用这一套 Cubays 运行库。
-2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.1.0.zip`，再重启 Cubase。
+2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.1.1.zip`，再重启 Cubase。
    也可在 Cubase 关闭时将压缩包直接解压到 `%APPDATA%\Cubays\mods`，使 `cubays-mcp\mod.json` 位于其下。
-3. 选择一种客户端配置。Codex 使用 `installer/out/cubays-mcp.toml` 中的配置段。
-   支持 `mcpServers` 的客户端使用 `installer/out/cubays-mcp.json` 中的 `cubays` 条目。
-   把条目合并到原配置，保留其他服务器。这两个文件指向本机仓库及独立 Python 环境，移动目录后需重新生成。
+3. 打开 **下部区域 → Mods → Cubays MCP 齿轮**。在编辑权限开关下方滚动阅读 **MCP 配置教程**。
+   首次安装按教程准备独立 Python 环境并运行 `configure.py`，关掉设置窗口再打开。
+   可直接选择并复制 Codex TOML 或通用 JSON，也可从 `%LOCALAPPDATA%\Cubays\mcp-config` 打开示例文件。
+   只合并 cubays 条目，保留其他服务器。脚本不会修改 MCP 客户端配置或编辑权限。升级、移动目录后可重新运行。
 4. 让客户端启动 MCP，然后调用 `cubase_status`。应返回实际版本和 `daw_service: true`。等待工程完全加载后再访问轨道。
 5. 默认仅允许读取宿主。需要走带、导出、导入或编辑时，点击 **Mods → Cubays MCP 齿轮 → 允许控制和编辑** 并保存。
    使用后可关闭。离线 MIDI 文件工具不经过宿主，不受此设置影响。

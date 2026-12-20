@@ -17,6 +17,8 @@ if (-not (Test-Path $python)) {
 & $python -m pip install --disable-pip-version-check --only-binary=:all: -r "$PSScriptRoot\requirements.txt"
 if ($LASTEXITCODE) { throw "Bridge dependencies unavailable" }
 $env:PYTHONDONTWRITEBYTECODE = "1"
+& $python "$PSScriptRoot\test_guide.py"
+if ($LASTEXITCODE) { throw "MCP guide tests failed" }
 if ($Test) {
     & $python "$PSScriptRoot\test_bridge.py"
     if ($LASTEXITCODE) { throw "MCP test failed" }
@@ -26,13 +28,10 @@ $version = (Get-Content -Raw "$PSScriptRoot\mod.json" | ConvertFrom-Json).versio
 $stage = "$build\mcp-package-$([guid]::NewGuid().ToString('N'))\cubays-mcp"
 New-Item -ItemType Directory -Force -Path $stage,$out | Out-Null
 Copy-Item -LiteralPath "$build\cubays_mcp.dll","$PSScriptRoot\mod.json","$root\LICENSE","$root\LICENSE-EXCEPTION" -Destination $stage
-foreach ($file in "server.py","midi_files.py","requirements.txt","README.md") {
+foreach ($file in "server.py","midi_files.py","configure.py","requirements.txt","README.md") {
     Copy-Item -LiteralPath "$PSScriptRoot\$file" -Destination $stage
 }
 Compress-Archive -Path $stage -DestinationPath "$out\cubays-mcp-$version.zip" -Force
-$config = @{mcpServers=@{cubays=@{command=$python;args=@("$PSScriptRoot\server.py")}}}
-[IO.File]::WriteAllText("$out\cubays-mcp.json", ($config | ConvertTo-Json -Depth 5))
-$toml = "[mcp_servers.cubays]" + [Environment]::NewLine + 'command = ' + ($python | ConvertTo-Json) +
-    [Environment]::NewLine + 'args = [' + ("$PSScriptRoot\server.py" | ConvertTo-Json) + ']'
-[IO.File]::WriteAllText("$out\cubays-mcp.toml", $toml)
+& $python "$PSScriptRoot\configure.py" --configs-only --output $out
+if ($LASTEXITCODE) { throw "Client configuration generation failed" }
 Write-Host "Packaged Cubays MCP $version and local client configuration in $out"
