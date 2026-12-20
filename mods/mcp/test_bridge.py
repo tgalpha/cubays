@@ -7,9 +7,11 @@ import subprocess
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+import server
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE.parents[1] / "build"
@@ -23,8 +25,17 @@ async def verify(edits, folder):
     project.mkdir(exist_ok=True)
     host = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=project)
     try:
-        assert host.stdout.readline().strip() == b"ready", "Close the real bridge before running this test"
-        params = StdioServerParameters(command=sys.executable, args=[str(HERE / "server.py")],
+        def expect(message, command=None):
+            if command:
+                host.stdin.write(command)
+                host.stdin.flush()
+            assert host.stdout.readline().strip() == message, host.poll()
+
+        expect(b"ready")
+        pipe = server.PIPE + f"-test-{host.pid}"
+        entry = (f"import sys; sys.path.insert(0, {str(HERE)!r}); import server; "
+                 f"server.PIPE = {pipe!r}; server.mcp.run(transport='stdio')")
+        params = StdioServerParameters(command=sys.executable, args=["-c", entry],
                                        env={**os.environ, "CUBAYS_MIDI_DIR": folder})
         async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
             await client.initialize()
@@ -81,7 +92,55 @@ async def verify(edits, folder):
                 await call("midi_write", True, output="bad.mid", notes=[dict(notes[0], pitch=128)])
                 await call("midi_read", True, file="C:\\other.mid")
                 assert (await call("midi_read", file="test.mid")) == first
-            print("PASS", "editing" if edits else "read-only", len(tools), "MCP tools")
+
+            instances = {status["instance_id"]}
+            for _ in range(5):
+                old = (await call("list_tracks"))["items"][0]["track_id"]
+                fx = (await call("list_inserts", track_id=old))["items"][0]["insert_id"]
+                expect(b"ready", b"r")
+                new = (await call("list_tracks"))["items"][0]["track_id"]
+                assert new != old
+                await call("list_inserts", True, track_id=old)
+                current = (await call("list_inserts", track_id=new))["items"][0]["insert_id"]
+                assert current != fx
+                await call("list_parameters", True, track_id=new, slot=0, insert_id=fx)
+                instances.add((await call("cubase_status"))["instance_id"])
+
+                expect(b"armed", b"q")
+                status = await call("cubase_status")  # disconnected while queued, then reconnected
+                expect(b"ready")
+                assert status["allow_edits"] == edits and status["daw_service"]
+                instances.add(status["instance_id"])
+            assert len(instances) == 11
+            if edits:
+                with patch.object(server, "PIPE", pipe):
+                    previous = server.call("snapshot_prepare")
+                    expect(b"ready", b"r")
+                    assert server.call("snapshot_prepare")["project"] != previous["project"]
+                    try:
+                        server.call("snapshot_export", **previous)
+                    except RuntimeError as exc:
+                        assert "Project changed" in str(exc)
+                    else:
+                        raise AssertionError("Export accepted an old project ID")
+                expect(b"armed", b"q")
+                result = await client.call_tool("transport", {"action": "play"})
+                assert result.isError and "not retried" in result.content[0].text
+                expect(b"ready")
+                await call("cubase_status")
+                # Drop a reply after the host has actually executed the command.
+                with patch.object(server, "PIPE", pipe), \
+                     patch.object(server.win32file, "WriteFile", wraps=server.win32file.WriteFile) as send, \
+                     patch.object(server.win32file, "ReadFile", side_effect=server.pywintypes.error(
+                         server.winerror.ERROR_BROKEN_PIPE, "ReadFile", "lost reply")):
+                    try:
+                        server.call("command", action="play")
+                    except RuntimeError as exc:
+                        assert "not retried" in str(exc)
+                    else:
+                        raise AssertionError("Lost reply reported as success")
+                    assert send.call_count == 1
+            print("PASS", "editing" if edits else "read-only", len(tools), "MCP tools, reload and reconnect")
     finally:
         host.communicate(input=b"exit", timeout=5)
         assert host.returncode == 0

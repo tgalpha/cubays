@@ -10,7 +10,7 @@ CuTrack track = reinterpret_cast<CuTrack>(1);
 CuInsert fx = reinterpret_cast<CuInsert>(2);
 int watches, gesture;
 double gain = .25;
-bool bypass, edits;
+bool bypass, edits, dropNext, reload;
 CuEventFn eventFn;
 void* eventData;
 
@@ -28,11 +28,6 @@ const CuDawApi api{1, sizeof(CuDawApi), 0, 0, run};
 int main(int argc, char** argv)
 {
     edits = argc == 2 && !std::strcmp(argv[1], "--edits");
-    HMODULE m = LoadLibraryW(L"cubays_mcp.dll");
-    if (!m) return 2;
-    auto start = reinterpret_cast<int(*)(const CuHost*)>(GetProcAddress(m, "CubaysModMain"));
-    auto stop = reinterpret_cast<void(*)()>(GetProcAddress(m, "CubaysModExit"));
-    if (!start || !stop) return 3;
     CuHost h{};
     h.apiVersion = CUBAYS_API_VERSION;
     h.structSize = sizeof h;
@@ -43,11 +38,17 @@ int main(int argc, char** argv)
         if (!length || length >= std::size(cwd)) return 0;
         return WideCharToMultiByte(CP_UTF8, 0, cwd, -1, buf, n, nullptr, nullptr) - 1;
     };
-    h.postToUi = [](const CuHost*, void(*fn)(void*), void* ctx) { fn(ctx); require(!gesture && !watches); };
+    h.postToUi = [](const CuHost*, void(*fn)(void*), void* ctx) {
+        // Simulate the loader purging a queued callback. Unload only once
+        // DispatchMessage returns and there are no DLL frames on the stack.
+        if (dropNext) { dropNext = false; reload = true; return; }
+        fn(ctx);
+        require(!gesture && !watches);
+    };
     h.service = [](const CuHost*, const char*, uint32_t) -> const void* { return &api; };
     h.settingGetBool = [](const CuHost*, const char*, int) { return edits ? 1 : 0; };
     h.subscribe = [](const CuHost*, CuEventFn fn, void* ctx) { eventFn = fn; eventData = ctx; return 1; };
-    h.unsubscribe = [](int n) { require(n == 1); };
+    h.unsubscribe = [](int n) { require(n == 1 && eventFn); eventFn = nullptr; };
     h.trackList = [](CuTrack* out, int cap) { if (cap) out[0] = track; return 1; };
     h.activeTrack = [] { return track; };
     h.trackInfo = [](CuTrack t, CuTrackInfo* info) {
@@ -78,18 +79,40 @@ int main(int argc, char** argv)
     h.paramBeginEdit = [](CuInsert, uint32_t id) { require(!gesture && id == 100); gesture = 1; };
     h.paramPerformEdit = [](CuInsert, uint32_t, double v) { require(gesture == 1); gain = v; gesture = 2; };
     h.paramEndEdit = [](CuInsert, uint32_t) { require(gesture == 2); gesture = 0; };
-    if (int rc = start(&h)) { std::fprintf(stderr, "Mod start failed %d\n", rc); return 4; }
-    std::puts("ready");
-    std::fflush(stdout);
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     auto until = GetTickCount64() + 90000;
-    while (GetTickCount64() < until) {
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        DWORD bytes = 0;
-        if (!PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &bytes, nullptr) || bytes) break;
-        Sleep(3);
-    }
-    stop();
-    FreeLibrary(m);
+    do {
+        HMODULE m = LoadLibraryW(L"cubays_mcp.dll");
+        if (!m) return 2;
+        auto start = reinterpret_cast<int(*)(const CuHost*)>(GetProcAddress(m, "CubaysModMain"));
+        auto stop = reinterpret_cast<void(*)()>(GetProcAddress(m, "CubaysModExit"));
+        if (!start || !stop) return 3;
+        if (int rc = start(&h)) { std::fprintf(stderr, "Mod start failed %d\n", rc); return 4; }
+        reload = false;
+        std::puts("ready");
+        std::fflush(stdout);
+        while (!reload && GetTickCount64() < until) {
+            MSG msg;
+            while (!reload && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            DWORD bytes = 0;
+            if (!PeekNamedPipe(input, nullptr, 0, nullptr, &bytes, nullptr)) break;
+            if (bytes) {
+                char cmd;
+                if (!ReadFile(input, &cmd, 1, &bytes, nullptr) || !bytes || cmd == 'e') break;
+                if (cmd == 'r') reload = true;
+                else {
+                    require(cmd == 'q');
+                    dropNext = true;
+                    std::puts("armed");
+                    std::fflush(stdout);
+                }
+            }
+            Sleep(3);
+        }
+        stop();
+        require(!eventFn && !watches && !gesture);
+        require(FreeLibrary(m) && !GetModuleHandleW(L"cubays_mcp.dll"));
+        if (reload) Sleep(100); // Leave a real gap in which CreateFile fails.
+    } while (reload);
     return 0;
 }

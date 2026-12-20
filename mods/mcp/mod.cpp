@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -52,17 +53,18 @@ uint32_t indexOf(const Value& args, const char* key, uint32_t max = INT_MAX)
 // outstanding edit requests. Never target the first track matching a name.
 std::map<CuTrack, string> tracks;
 std::map<CuInsert, string> inserts;
+string instanceId, project;
 uint64_t serial;
-uint64_t project;
+string nextId() { return instanceId + "-" + to_string(++serial); }
 template<class T> string token(std::map<T, string>& ids, T key)
 {
     auto& id = ids[key];
-    if (id.empty()) id = to_string(++serial);
+    if (id.empty()) id = nextId();
     return id;
 }
 void projectChanged(void*, CuEvent event)
 {
-    if (event == CU_EVENT_PROJECT_CHANGED) { tracks.clear(); inserts.clear(); project = ++serial; }
+    if (event == CU_EVENT_PROJECT_CHANGED) { tracks.clear(); inserts.clear(); project = nextId(); }
 }
 bool editing() { return host->settingGetBool(host, "allowEdits", 0) == 1; }
 void requireEdit()
@@ -135,14 +137,15 @@ string execute(const Value& a)
         int length = host->projectDir(dir, sizeof dir);
         if (length <= 0 || length >= int(sizeof dir)) throw Error("Open a saved project first");
         if (op == "snapshot_prepare")
-            return "{\"project\":" + quote(to_string(project)) + ",\"directory\":" + quote(dir) + "}";
-        if (a["project"].str() != to_string(project) || a["directory"].str() != dir)
+            return "{\"project\":" + quote(project) + ",\"directory\":" + quote(dir) + "}";
+        if (a["project"].str() != project || a["directory"].str() != dir)
             throw Error("Project changed before MIDI export");
         if (daw->run("midi_snapshot") != 1) throw Error("MIDI export unavailable");
         return "{\"command_accepted\":true}";
     }
     if (op == "status") {
         return "{\"cubase\":" + quote(host->hostVersion) + ",\"allow_edits\":" + boolean(editing()) +
+            ",\"instance_id\":" + quote(instanceId) +
             ",\"daw_service\":" + boolean(daw != nullptr) + ",\"track_count\":" + to_string(listed().size()) + "}";
     }
     if (op == "command") {
@@ -270,7 +273,10 @@ HANDLE createPipe()
     SECURITY_ATTRIBUTES sa{sizeof(sa)};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr))
         return INVALID_HANDLE_VALUE;
-    HANDLE result = CreateNamedPipeW(LR"(\\.\pipe\cubays-mcp-v1)",
+    // Synthetic hosts must never share an endpoint with a live Cubase project.
+    std::wstring name = LR"(\\.\pipe\cubays-mcp-v1)";
+    if (!std::strcmp(host->hostVersion, "test")) name += L"-test-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE result = CreateNamedPipeW(name.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1, maxReply, maxRequest, 0, &sa);
@@ -334,20 +340,25 @@ void poll()
 }
 LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_TIMER) { poll(); return 0; }
+    if (msg == WM_TIMER && w == window && wp == 1) { poll(); return 0; }
     return DefWindowProcW(w, msg, wp, lp);
 }
 HINSTANCE instance;
 void stop()
 {
-    if (subscription > 0) host->unsubscribe(subscription);
-    subscription = 0;
+    // Invalidate queued work before any cleanup can pump window messages.
+    // Cubays purges this module's postToUi callbacks before FreeLibrary.
+    if (pipe != INVALID_HANDLE_VALUE) {
+        reset();
+        CloseHandle(pipe);
+        pipe = INVALID_HANDLE_VALUE;
+    }
     if (window) { KillTimer(window, 1); DestroyWindow(window); window = nullptr; }
     if (instance) { UnregisterClassW(windowClass, instance); instance = nullptr; }
-    if (pipe != INVALID_HANDLE_VALUE) { CloseHandle(pipe); pipe = INVALID_HANDLE_VALUE; }
+    if (subscription > 0) host->unsubscribe(subscription);
+    subscription = 0;
     tracks.clear();
     inserts.clear();
-    pending.clear();
     host = nullptr;
     daw = nullptr;
 }
@@ -355,7 +366,7 @@ void stop()
 
 extern "C" CU_EXPORT int CubaysModMain(const CuHost* h)
 {
-    if (!h || !CU_HOST_HAS_FN(h, trackWatch) || !h->trackInfo || !h->trackList ||
+    if (!h || !h->hostVersion || !CU_HOST_HAS_FN(h, trackWatch) || !h->trackInfo || !h->trackList ||
         !h->postToUi || !h->settingGetBool || !h->subscribe || !h->unsubscribe) return -1;
     host = h;
     if (CU_HOST_HAS_FN(h, service)) {
@@ -366,9 +377,10 @@ extern "C" CU_EXPORT int CubaysModMain(const CuHost* h)
     if (pipe == INVALID_HANDLE_VALUE) { stop(); return -2; }
     state = State::Listening;
     FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    serial = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    project = ++serial;
+    GetSystemTimePreciseAsFileTime(&ft);
+    instanceId = to_string(GetCurrentProcessId()) + "-" + to_string((uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+    serial = 0;
+    project = nextId();
     subscription = h->subscribe(h, projectChanged, nullptr);
     if (subscription <= 0 || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&procedure), &instance)) {
@@ -378,7 +390,7 @@ extern "C" CU_EXPORT int CubaysModMain(const CuHost* h)
     wc.hInstance = instance;
     wc.lpfnWndProc = procedure;
     wc.lpszClassName = windowClass;
-    if (!RegisterClassW(&wc)) { stop(); return -4; }
+    if (!RegisterClassW(&wc)) { instance = nullptr; stop(); return -4; }
     window = CreateWindowExW(0, windowClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, nullptr);
     if (!window || !SetTimer(window, 1, 25, nullptr)) { stop(); return -5; }
     return 0;

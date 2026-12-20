@@ -19,6 +19,7 @@ import pywintypes
 import win32con
 import win32file
 import win32pipe
+import winerror
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
@@ -35,45 +36,58 @@ Transport = Literal["play", "stop", "record", "toggle_cycle", "return_to_zero", 
 Selection = Literal["quantize", "quantize_lengths", "transpose_up", "transpose_down", "legato", "fixed_lengths"]
 
 
+_READS = {"status", "tracks", "inserts", "parameters", "snapshot_prepare"}
+_TRANSIENT = {winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PIPE_BUSY, winerror.ERROR_BROKEN_PIPE,
+              winerror.ERROR_NO_DATA, winerror.ERROR_PIPE_NOT_CONNECTED}
+
+
 def call(op: str, **args) -> dict[str, object]:
-    deadline = time.monotonic() + 3
+    retry_until = time.monotonic() + 3
     while True:
+        pipe = None
         try:
             # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: no client impersonation.
             pipe = win32file.CreateFile(PIPE, win32con.GENERIC_READ | win32con.GENERIC_WRITE, 0, None,
                                         win32con.OPEN_EXISTING, 0x00110000, None)
-            break
+            return _exchange(pipe, op, args)
         except pywintypes.error as exc:
-            if exc.winerror == 231 and time.monotonic() < deadline:
-                time.sleep(.025)
-                continue
-            raise RuntimeError("Cubays MCP is offline or busy. Check the mod in Cubase.") from exc
-    try:
-        request = json.dumps(dict(op=op, expires=ticks() + 4000, **args), allow_nan=False).encode()
-        if len(request) > 8192:
-            raise ValueError("Request too large")
-        win32file.WriteFile(pipe, request)
-        dialogs = op == "snapshot_export" or args.get("action") in ("midi_import", "midi_export")
-        deadline = time.monotonic() + (120 if dialogs else 6)
-        while time.monotonic() < deadline:
-            _, size, _ = win32pipe.PeekNamedPipe(pipe, 0)
-            if size:
-                if size > 262144:
-                    raise RuntimeError("Oversized reply")
-                _, payload = win32file.ReadFile(pipe, size)
-                result = json.loads(payload)
-                if "error" in result:
-                    raise RuntimeError(result["error"])
-                return result["result"]
-            time.sleep(.015)
-        raise TimeoutError("Cubase did not reply. Inspect project state before retrying an edit.")
-    finally:
-        pipe.Close()
+            # Once WriteFile is possible, even a broken pipe cannot tell us
+            # whether Cubase already applied the edit. Fail closed for new ops.
+            if pipe is not None and op not in _READS:
+                raise RuntimeError("Cubays disconnected. Outcome unknown. The request was not retried. "
+                                   "Check Cubase before repeating it.") from exc
+            if exc.winerror not in _TRANSIENT or time.monotonic() >= retry_until:
+                raise RuntimeError("Cubays MCP is offline or busy. Check the mod in Cubase.") from exc
+        finally:
+            if pipe is not None:
+                pipe.Close()
+        time.sleep(.025)
+
+
+def _exchange(pipe, op, args):
+    request = json.dumps(dict(op=op, expires=ticks() + 4000, **args), allow_nan=False).encode()
+    if len(request) > 8192:
+        raise ValueError("Request too large")
+    win32file.WriteFile(pipe, request)
+    dialogs = op == "snapshot_export" or args.get("action") in ("midi_import", "midi_export")
+    deadline = time.monotonic() + (120 if dialogs else 6)
+    while time.monotonic() < deadline:
+        _, size, _ = win32pipe.PeekNamedPipe(pipe, 0)
+        if size:
+            if size > 262144:
+                raise RuntimeError("Oversized reply")
+            _, payload = win32file.ReadFile(pipe, size)
+            result = json.loads(payload)
+            if "error" in result:
+                raise RuntimeError(result["error"])
+            return result["result"]
+        time.sleep(.015)
+    raise TimeoutError("Cubase did not reply. Inspect project state before retrying an edit.")
 
 
 @mcp.tool()
 def cubase_status() -> dict[str, object]:
-    """Report the live host version, visible track count, editing permission and command service."""
+    """Report host, tracks and permissions. Refresh track and insert IDs when instance_id changes."""
     return call("status")
 
 

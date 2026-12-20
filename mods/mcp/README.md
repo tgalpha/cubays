@@ -1,4 +1,4 @@
-# Cubays MCP 0.1.1
+# Cubays MCP 0.1.2
 
 Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
@@ -6,7 +6,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 1. 退出 Cubase，运行本分支新构建的 `installer/out/Cubays-Setup-1.0.0-cubase15-preview.exe`。
    旧预览版没有 `cubays.daw` 服务，无法发送走带和 MIDI 命令。15 和 16 共用这一套 Cubays 运行库。
-2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.1.1.zip`，再重启 Cubase。
+2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.1.2.zip`。
    也可在 Cubase 关闭时将压缩包直接解压到 `%APPDATA%\Cubays\mods`，使 `cubays-mcp\mod.json` 位于其下。
 3. 打开 **下部区域 → Mods → Cubays MCP 齿轮**。在编辑权限开关下方滚动阅读 **MCP 配置教程**。
    首次安装按教程准备独立 Python 环境并运行 `configure.py`，关掉设置窗口再打开。
@@ -21,6 +21,16 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 **同一账号下的其他本机程序也能使用此接口。** 只对可信客户端启用编辑权限。
 若客户端连接远程模型，轨道名称、插件参数或 MIDI 数据可能被客户端发给其服务商。
 网络盘上的工程请使用手动导出。操作失败或超时后先检查工程状态，再考虑是否重试。
+
+## 热重载
+
+从 0.1.2 起，Cubays 会在 DLL 或 `mod.json` 更新并稳定后自动重载。可在 **Mods** 中手动重载。
+从正在运行的 0.1.0 或 0.1.1 升级时，旧版本禁用了热重载，需重启一次 Cubase。
+只更新 DLL 时可以保持 MCP 客户端连接。更新 `server.py` 或 `midi_files.py` 后，请在客户端重启 Cubays MCP 服务。
+
+重载后，`cubase_status` 的 `instance_id` 会变化。请重新调用 `list_tracks` 和 `list_inserts` 获取新 ID。
+重载期间，客户端会在 3 秒内尝试恢复连接。发送后断开的只读请求可以自动重试。
+走带、编辑和导出等请求一旦尝试发送就不会自动重发。若结果未知，先在 Cubase 中确认是否已执行。
 
 ## 工具
 
@@ -76,7 +86,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 ## 构建和实测
 
 在仓库根目录运行以下 PowerShell 命令。需要 MSVC、CMake、Inno Setup 6 和 Python 3.11。
-测试会加载真实 DLL 到模拟宿主，通过 MCP 客户端验证接口。运行测试前关闭已加载此 mod 的 Cubase。
+模拟宿主使用独立的测试管道，通过 MCP 客户端验证实际 DLL 的接口、反复卸载与重载、断线重连和旧 ID 失效。
 
 ```powershell
 .\scripts\build.ps1
