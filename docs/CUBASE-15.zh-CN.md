@@ -5,6 +5,8 @@
 
 ## 使用
 
+如需从本机 AI 客户端操作 Cubase，请查看 [Cubays MCP](../mods/mcp/README.md)。这个可选 mod 独立安装，默认只读。
+
 1. 退出 Cubase 和使用同一共享组件的其他宿主。已有 Cubays 用户请先备份配置和 mod。
    15 和 16 共用组件、运行库和用户数据，安装预览版会替换现有运行库。
 2. 运行本分支生成的 `Cubays-Setup-1.0.0-cubase15-preview.exe`，选择含 `Cubase15.exe` 的目录。

@@ -148,6 +148,7 @@ No API yet: events, selection and colour editing are planned as core categories 
 | hook a function by address or by symbol name | `hook`, `hookSymbol` | [Internals](MODS.md#internals-layer-3) |
 | change a few bytes of Cubase's code, with verification, and undo it | `patchCode`, `patchSymbol`, `unpatchCode`, `repatchCodeBatch` | [Verified code patching](MODS.md#verified-code-patching-check-cu_host_has_fn) |
 | get a core service table (`cubays.<category>`, Cubays 1.0.0) and guard its functions | `service`, `cuGetInternalsApi`, `CU_SVC_HAS_FN` | [Services (service tables)](MODS.md#services-service-tables) |
+| run a fixed transport or MIDI action on the UI thread | `cubays.daw` v1 | [service_daw.h](../sdk/include/cubays/service_daw.h) |
 | know whether Cubase's offsets and vtable slots from the symbol map may be used, and why not | `cubays.internals`: `symbolsTrusted`, `trustNote` | [`cubays.internals` v1](MODS.md#cubaysinternals-v1-cubaysservice_internalsh-every-function-any-thread) |
 | check that an address is code of Cubase itself | `cubays.internals`: `isCodeAddr` | [`cubays.internals` v1](MODS.md#cubaysinternals-v1-cubaysservice_internalsh-every-function-any-thread) |
 | check how many entries of a Cubase vtable are Cubase code, or get a virtual function of an object after checking its slot | `cubays.internals`: `vtableSlotCount`, `vtableSlot` | [`cubays.internals` v1](MODS.md#cubaysinternals-v1-cubaysservice_internalsh-every-function-any-thread) |

@@ -127,6 +127,7 @@ add_library(CubaysCore SHARED
   loader/src/service.cpp
   loader/src/service_logic.cpp
   loader/src/service_internals.cpp
+  loader/src/service_daw.cpp
   loader/src/cubase.cpp
   loader/src/embed.cpp
   loader/src/childview.cpp
@@ -221,6 +222,15 @@ target_include_directories(cubays_ui PRIVATE loader/ui)
 target_link_libraries(cubays_ui PRIVATE cubays_sdk user32)
 set_target_properties(cubays_ui PROPERTIES OUTPUT_NAME "ui")
 cu_no_build_paths(minhook miniz CubaysCore cubays_ui)
+
+# Separately packaged mod, never installed or enabled by the core installer.
+add_library(cubays_mcp MODULE EXCLUDE_FROM_ALL mods/mcp/mod.cpp loader/src/json.cpp)
+target_include_directories(cubays_mcp PRIVATE loader/src)
+target_link_libraries(cubays_mcp PRIVATE cubays_sdk advapi32 user32)
+cu_no_build_paths(cubays_mcp)
+add_executable(cubays_mcp_test_host EXCLUDE_FROM_ALL mods/mcp/test_host.cpp)
+target_link_libraries(cubays_mcp_test_host PRIVATE cubays_sdk user32)
+add_dependencies(cubays_mcp_test_host cubays_mcp)
 
 # Offline check of the pure key-command logic (no Cubase): build/cubays-keycmd-selftest.exe
 add_executable(cubays_keycmd_selftest

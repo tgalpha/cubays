@@ -4,6 +4,8 @@
 // header exists under sdk/include, defines the name, and that docs/API-INDEX.md has a table row naming the service.
 // A new category adds its line here, its header and its core file. The name / version macros come from the header.
 #include <cubays/service_internals.h>
+#include <cubays/service_daw.h>
 
 #define CU_CORE_SERVICES(X) \
+    X(kDawService, CU_SVC_DAW_NAME, CU_DAW_API_VERSION, "cubays/service_daw.h") \
     X(kInternalsService, CU_SVC_INTERNALS_NAME, CU_INTERNALS_API_VERSION, "cubays/service_internals.h")

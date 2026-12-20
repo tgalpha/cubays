@@ -1,0 +1,95 @@
+// Integration fixture. Load the actual DLL and drive its UI queue without Cubase.
+#include <windows.h>
+#include <cubays/service_daw.h>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+
+namespace {
+CuTrack track = reinterpret_cast<CuTrack>(1);
+CuInsert fx = reinterpret_cast<CuInsert>(2);
+int watches, gesture;
+double gain = .25;
+bool bypass, edits;
+CuEventFn eventFn;
+void* eventData;
+
+void require(bool ok) { if (!ok) ExitProcess(42); }
+int run(const char* action)
+{
+    if (!std::strcmp(action, "midi_snapshot")) {
+        return CopyFileW(L"sample.mid", L"export.mid", TRUE) != 0;
+    }
+    if (!std::strcmp(action, "return_to_zero")) eventFn(eventData, CU_EVENT_PROJECT_CHANGED);
+    return !std::strcmp(action, "play") || !std::strcmp(action, "quantize") || !std::strcmp(action, "return_to_zero");
+}
+const CuDawApi api{1, sizeof(CuDawApi), 0, 0, run};
+}
+int main(int argc, char** argv)
+{
+    edits = argc == 2 && !std::strcmp(argv[1], "--edits");
+    HMODULE m = LoadLibraryW(L"cubays_mcp.dll");
+    if (!m) return 2;
+    auto start = reinterpret_cast<int(*)(const CuHost*)>(GetProcAddress(m, "CubaysModMain"));
+    auto stop = reinterpret_cast<void(*)()>(GetProcAddress(m, "CubaysModExit"));
+    if (!start || !stop) return 3;
+    CuHost h{};
+    h.apiVersion = CUBAYS_API_VERSION;
+    h.structSize = sizeof h;
+    h.hostVersion = "test";
+    h.projectDir = [](char* buf, int n) {
+        wchar_t cwd[4096]{};
+        DWORD length = GetCurrentDirectoryW(DWORD(std::size(cwd)), cwd);
+        if (!length || length >= std::size(cwd)) return 0;
+        return WideCharToMultiByte(CP_UTF8, 0, cwd, -1, buf, n, nullptr, nullptr) - 1;
+    };
+    h.postToUi = [](const CuHost*, void(*fn)(void*), void* ctx) { fn(ctx); require(!gesture && !watches); };
+    h.service = [](const CuHost*, const char*, uint32_t) -> const void* { return &api; };
+    h.settingGetBool = [](const CuHost*, const char*, int) { return edits ? 1 : 0; };
+    h.subscribe = [](const CuHost*, CuEventFn fn, void* ctx) { eventFn = fn; eventData = ctx; return 1; };
+    h.unsubscribe = [](int n) { require(n == 1); };
+    h.trackList = [](CuTrack* out, int cap) { if (cap) out[0] = track; return 1; };
+    h.activeTrack = [] { return track; };
+    h.trackInfo = [](CuTrack t, CuTrackInfo* info) {
+        require(t == track && info->structSize == sizeof *info);
+        info->type = CU_TRACK_INSTRUMENT;
+        info->flags = CU_TRACK_SELECTED | CU_TRACK_ENABLED | CU_TRACK_HAS_INSERTS;
+        return 1;
+    };
+    h.trackName = [](CuTrack, char* buf, int n) { return snprintf(buf, n, "钢琴 \"1\""); };
+    h.trackWatch = [](CuTrack, int on) { watches += on ? 1 : -1; return watches; };
+    h.insertCount = [](CuTrack) { require(watches == 1); return 2; };
+    h.insertAt = [](CuTrack, int i) { return i == 0 ? fx : nullptr; };
+    h.insertSlotIndex = [](CuInsert) { return 0; };
+    h.insertName = [](CuInsert, char* buf, int n) { return snprintf(buf, n, "Gain"); };
+    h.insertBypassed = [](CuInsert) { return int(bypass); };
+    h.setInsertBypassed = [](CuInsert, int v) { bypass = v != 0; };
+    h.insertActive = [](CuInsert) { return 1; };
+    h.insertEditController = [](CuInsert i) -> void* { return i; };
+    h.paramCount = [](CuInsert) { return 2; };
+    h.paramInfo = [](CuInsert, int i, CuParamInfo* out) {
+        out->id = 100 + i;
+        out->flags = i ? 2 : 0;
+        strcpy_s(out->title, i ? "Meter" : "Gain");
+        return 0;
+    };
+    h.paramGet = [](CuInsert, uint32_t) { return gain; };
+    h.paramToString = [](CuInsert, uint32_t, double v, char* buf, int n) { return snprintf(buf, n, "%.2f", v); };
+    h.paramBeginEdit = [](CuInsert, uint32_t id) { require(!gesture && id == 100); gesture = 1; };
+    h.paramPerformEdit = [](CuInsert, uint32_t, double v) { require(gesture == 1); gain = v; gesture = 2; };
+    h.paramEndEdit = [](CuInsert, uint32_t) { require(gesture == 2); gesture = 0; };
+    if (int rc = start(&h)) { std::fprintf(stderr, "Mod start failed %d\n", rc); return 4; }
+    std::puts("ready");
+    std::fflush(stdout);
+    auto until = GetTickCount64() + 90000;
+    while (GetTickCount64() < until) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        DWORD bytes = 0;
+        if (!PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &bytes, nullptr) || bytes) break;
+        Sleep(3);
+    }
+    stop();
+    FreeLibrary(m);
+    return 0;
+}

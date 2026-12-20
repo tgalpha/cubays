@@ -1,0 +1,92 @@
+# Cubays MCP 0.1.0
+
+Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
+
+## 本机安装
+
+1. 退出 Cubase，运行本分支新构建的 `installer/out/Cubays-Setup-1.0.0-cubase15-preview.exe`。
+   旧预览版没有 `cubays.daw` 服务，无法发送走带和 MIDI 命令。15 和 16 共用这一套 Cubays 运行库。
+2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.1.0.zip`，再重启 Cubase。
+   也可在 Cubase 关闭时将压缩包直接解压到 `%APPDATA%\Cubays\mods`，使 `cubays-mcp\mod.json` 位于其下。
+3. 选择一种客户端配置。Codex 使用 `installer/out/cubays-mcp.toml` 中的配置段。
+   支持 `mcpServers` 的客户端使用 `installer/out/cubays-mcp.json` 中的 `cubays` 条目。
+   把条目合并到原配置，保留其他服务器。这两个文件指向本机仓库及独立 Python 环境，移动目录后需重新生成。
+4. 让客户端启动 MCP，然后调用 `cubase_status`。应返回实际版本和 `daw_service: true`。等待工程完全加载后再访问轨道。
+5. 默认仅允许读取宿主。需要走带、导出、导入或编辑时，点击 **Mods → Cubays MCP 齿轮 → 允许控制和编辑** 并保存。
+   使用后可关闭。离线 MIDI 文件工具不经过宿主，不受此设置影响。
+
+桥接程序不监听 TCP 端口。客户端经 stdio 启动 Python 进程，再通过本机命名管道连接 DLL。
+管道只允许同一 Windows 用户访问，一个会话中仅支持一个 Cubays MCP 宿主。
+**同一账号下的其他本机程序也能使用此接口。** 只对可信客户端启用编辑权限。
+若客户端连接远程模型，轨道名称、插件参数或 MIDI 数据可能被客户端发给其服务商。
+网络盘上的工程请使用手动导出。操作失败或超时后先检查工程状态，再考虑是否重试。
+
+## 工具
+
+| 名称 | 用法 |
+| --- | --- |
+| `cubase_status` | 检查版本、编辑权限、命令服务和可见轨道数 |
+| `list_tracks` | 可见轨道的 ID、名称、颜色、类型、选择状态、混音通道和插入能力 |
+| `list_inserts` | 按 `track_id` 读取插槽，包括空位、旁通和激活状态 |
+| `list_parameters` | 用 `track_id`、`slot` 和 `insert_id` 查询 VST3 参数、显示值、单位、步数和只读标志 |
+| `set_parameter` | 再提供 `index`、`param_id` 和 0 到 1 的 `normalized`。返回即时读取值，写自动化开启时可能记录改动 |
+| `set_bypass` | 修改 `bypassed`，待宿主刷新后用 `list_inserts` 核实 |
+| `transport` | `play`、`stop`、`record`、`toggle_cycle`、`return_to_zero`、`previous_bar`、`next_bar`、`left_locator`、`right_locator` |
+| `midi_edit_selection` | 选中一条 MIDI 或乐器轨和待编辑片段，指定 `track_id` 和 `transpose_up`、`transpose_down`、`quantize`、`quantize_lengths`、`legato` 或 `fixed_lengths` |
+| `midi_snapshot` | 让 Cubase 写出当前工程 MIDI，复制到交换目录，返回文件名、轨道名及每拍 tick 数 |
+| `midi_files` | 列出交换目录和可用 MIDI 文件 |
+| `midi_read` | 按文件名和文件内 `track_index` 读取音符、力度、起点、时长、释放力度及 CC |
+| `midi_write` | 新建 MIDI 或复制源文件并替换指定轨道的音符或 CC，禁止覆盖已有文件 |
+| `midi_dialog` | `import` 或 `export` 打开 Cubase 文件对话框，需在界面完成选择，等待上限 120 秒 |
+
+宿主命令返回接受状态。实际结果取决于窗口焦点、当前选择和 Cubase 配置。
+录音会写入工程。选区命令检查唯一可见选中轨，无法排除编辑器中的跨轨选区。请先核对选区。
+轨道和效果器 ID 仅在当前工程会话内有效。切换工程、替换效果器后请重新列举。
+索引从 0 开始。宿主列表使用 `offset`、`limit` 分页，每次最多 64 项。
+
+## MIDI 示例
+
+默认交换目录为 `%USERPROFILE%\Documents\Cubays MIDI`，可在客户端设置环境变量 `CUBAYS_MIDI_DIR` 改为专用目录。
+仅接受目录中的文件名，支持 8 MiB 以内、使用每拍 tick 计时的标准 MIDI 0/1 格式。
+
+- 读取工程前，先确认可以写入工程目录。**Cubase 会写入并可能覆盖工程同名的 .mid 文件。**
+  调用 `midi_snapshot({"confirm_project_midi_write":true})`。这一步需要已保存的工程。
+  导出范围和分轨方式由 Cubase 决定。文件轨道号与工程的轨道 ID 不相同，先查看返回的 `track_names`。
+- 调用 `midi_read({"file":"快照文件名.mid","track_index":1})`。音符和 CC 各自按相同偏移分页，每页最多 512 条。
+  对比 `note_count` 和 `cc_count`，收齐所有页再替换。若有未配对音符，结果会标出 `unpaired`。
+- 下例是 `midi_write` 的输入。时间使用 tick，通道从 1 到 16，音高和 CC 值从 0 到 127。
+
+```json
+{
+  "output": "phrase.mid",
+  "ppq": 480,
+  "notes": [
+    {"tick": 0, "duration": 360, "pitch": 60, "velocity": 85},
+    {"tick": 480, "duration": 240, "pitch": 64, "velocity": 90}
+  ],
+  "controls": [{"tick": 240, "control": 1, "value": 55}]
+}
+```
+
+- 传入 `source` 和 `track_index` 可以复制并修改已有文件。传入的数组替换这一轨该类事件的全集，空数组清空，省略则保留。
+  同通道同音高重叠的写入会被拒绝。新文件未自动写回工程，调用 `midi_dialog({"action":"import"})` 或将文件拖到目标轨道。
+  此版本没有直接按音符 ID 修改任意工程片段的接口。
+
+## 构建和实测
+
+在仓库根目录运行以下 PowerShell 命令。需要 MSVC、CMake、Inno Setup 6 和 Python 3.11。
+测试会加载真实 DLL 到模拟宿主，通过 MCP 客户端验证接口。运行测试前关闭已加载此 mod 的 Cubase。
+
+```powershell
+.\scripts\build.ps1
+.\installer\build-installer.ps1
+.\mods\mcp\build.ps1 -Test
+```
+
+使用 `build/mcp-env` 独立安装 Python 依赖。安装包与客户端配置输出到 `installer/out/`，不会修改系统设置或客户端配置。
+单独使用压缩包时，可将其中的 `server.py`、`midi_files.py` 和 `requirements.txt` 放在同一可信目录，
+用独立 Python 环境安装依赖，并将其 python.exe 和 server.py 的完整路径分别作为客户端的 command 和首个参数。
+
+本机验证包括 27 条可见轨道、三个 VST3 插件的参数读取、旁通状态的 PingPongDelay 参数写入和恢复、
+播放、停止、前后移动小节、回零。独立工程导入两音符及一条 CC，完成快照回读、选区升降半音及再次回读。
+旁通切换仅在模拟宿主中验证。未实测录音、循环、定位器、所有 MIDI 编辑命令或所有第三方插件。
