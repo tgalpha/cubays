@@ -12,6 +12,8 @@ from unittest.mock import patch
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import server
+import numpy as np
+import soundfile as sf
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE.parents[1] / "build"
@@ -36,11 +38,11 @@ async def verify(edits, folder):
         entry = (f"import sys; sys.path.insert(0, {str(HERE)!r}); import server; "
                  f"server.PIPE = {pipe!r}; server.mcp.run(transport='stdio')")
         params = StdioServerParameters(command=sys.executable, args=["-c", entry],
-                                       env={**os.environ, "CUBAYS_MIDI_DIR": folder})
+                                       env={**os.environ, "CUBAYS_MIDI_DIR": folder, "CUBAYS_VOCAL_DIR": folder})
         async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
             await client.initialize()
             tools = (await client.list_tools()).tools
-            assert len(tools) == 16
+            assert len(tools) == 23
 
             async def call(tool, fail=False, **kw):
                 result = await client.call_tool(tool, kw)
@@ -76,6 +78,80 @@ async def verify(edits, folder):
             assert (await call("midi_read_notes", **clip))["items"] == (chord if edits else [])
             assert (await call("midi_list_parts", track_id=tid))["items"][0]["event_count"] == (4 if edits else 1)
             assert (await call("midi_files"))["files"] == []
+            content = await call("midi_read_events", **clip)
+            rev = content["revision"]
+            assert content["items"][0]["kind"] == "bend" and content["items"][0]["value"] == 0
+            pedal = [dict(kind="cc", tick=i * 240, control=64, value=v, channel=3) for i,v in enumerate([127, 0])]
+            bends = [dict(kind="bend", tick=i * 120, value=v, channel=3) for i,v in enumerate([-8192, 8191, 0])]
+            note = dict(kind="note", pitch=55, duration=235, tick=10, velocity=105, release_velocity=29, channel=3)
+            items = pedal + bends + [note]
+            write = dict(**clip, mode="append", events=items)
+            plan = await call("midi_write_events", **write)
+            assert plan["preview"] and plan["insert_count"] == 6 and not plan["verified"]
+            assert (await call("midi_read_events", **clip))["revision"] == rev
+            for bad in [dict(bends[0],value=8192), dict(note,release_velocity=-1), dict(pedal[0],control=128),
+                        dict(pedal[0],value=128),dict(note,tick=1920),dict(note,kind="unknown")]:
+                await call("midi_write_events", True, mode="append", events=[bad], **clip)
+            await call("midi_write_events", True, mode="append", events=pedal*2, **clip)
+            await call("midi_write_events", True, mode="clear", scope="all", revision=rev, preview=False, **clip)
+            applied = await call("midi_write_events", not edits, preview=False, **write)
+            if edits:
+                assert applied["verified"] and applied["revision"] != rev
+                await call("midi_read_events", True, revision=rev, **clip)
+                await call("midi_write_events", True, mode="clear", scope="all", revision=rev,
+                           confirm_remove=True, preview=False, **clip)
+                read = await call("midi_read_events", **clip)
+                assert [dict(e,index=i+4) for i,e in enumerate(items)] == read["items"][4:]
+                assert read["items"][1]["release_velocity"] == 64
+                async def change(mode, **kw):
+                    rev = (await call("midi_read_events", **clip))["revision"]
+                    return await call("midi_write_events", mode=mode, preview=False, revision=rev,
+                                      confirm_remove=True, **kw, **clip)
+                replaced = await change("replace", scope="cc", channel=3, control=64, events=[dict(pedal[0],value=100)])
+                assert replaced["remove_count"] == 2 and replaced["result_count"] == 9
+                cut = await change("clear", scope="bend", channel=3, start_tick=120, end_tick=240)
+                assert cut["remove_count"] == 1
+                read = await call("midi_read_events", **clip)
+                idx = next(e["index"] for e in read["items"] if e.get("pitch")==55)
+                await change("patch", indices=[idx], events=[dict(note,pitch=56)])
+                assert (await call("midi_read_notes", **clip))["items"][-1]["pitch"] == 56
+                await change("patch", indices=[0])
+                empty = await change("clear", scope="all")
+                assert empty["remove_count"] == 7 and (await call("midi_read_events", **clip))["total"] == 0
+                curve = [dict(kind="cc", tick=i, control=11, value=i % 128) for i in range(400)]
+                assert (await change("append",events=curve))["insert_count"] == 400
+                assert (await call("midi_read_events", **clip,offset=390))["total"] == 400
+                await change("clear",scope="all")
+            expect(b"changed", b"a")
+            audio = (await call("vocal_list_events", track_id=tid))["items"][0]
+            assert audio["target"] and audio["native_length"] == 5
+            editor = dict(track_id=tid,event_id=audio["event_id"])
+            for action in ("warp_copy", "pitch_quantize"):
+                query = await call("vocal_editor_command", **editor,action=action)
+                assert query["registered"] and not query["executed"]
+                response = await call("vocal_editor_command", not edits, **editor,action=action,
+                                      confirm_current_selection=True)
+                if edits:
+                    assert response["command_accepted"] and not response["verified"]
+            await call("vocal_editor_command", True, **editor, action="not_real")
+            await call("vocal_editor_command", True, track_id=tid,event_id="old", action="warp_copy",
+                       confirm_current_selection=True)
+            assert not (await call("vocal_editor_command", **editor,action="warp_paste"))["registered"]
+            await call("vocal_editor_command", True, **editor,action="warp_paste", confirm_current_selection=True)
+            expect(b"changed", b"u")
+            await call("vocal_editor_command", True, **editor,action="warp_copy",confirm_current_selection=True)
+            expect(b"changed", b"n")
+            expect(b"changed", b"a")
+            project_audio = project / "Audio"
+            project_audio.mkdir(exist_ok=True)
+            source = dict(file="dry.wav")
+            sf.write(Path(folder)/"dry.wav", .3*np.sin(np.arange(24000)*2*np.pi*445/24000),24000)
+            assert "dry.wav" in (await call("vocal_sources"))["items"]
+            await call("vocal_sources", not edits, folder="project")
+            assert (await call("vocal_analyze",source=source))["total"] == 1
+            plan = await call("vocal_plan",source=source,guide=dict(bpm=120,scale=[9]),render_preview=True)
+            assert not plan["project_modified"] and (Path(folder)/plan["preview_file"]).is_file()
+            await call("vocal_analyze",True,source=dict(file="../dry.wav"))
             slots = (await call("list_inserts", track_id=tid))["items"]
             assert len(slots) == 2 and slots[1]["insert_id"] is None
             target = dict(track_id=tid, slot=0, insert_id=slots[0]["insert_id"])

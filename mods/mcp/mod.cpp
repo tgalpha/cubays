@@ -55,6 +55,9 @@ uint32_t indexOf(const Value& args, const char* key, uint32_t max = INT_MAX)
 std::map<CuTrack, string> tracks;
 std::map<CuInsert, string> inserts;
 std::map<decltype(live::Part{}.identity()), string> parts;
+std::map<decltype(live::AudioEvent{}.identity()), string> audioIds;
+struct Snapshot { string revision; live::Events content; };
+std::map<string, Snapshot> snapshots;
 string instanceId, project;
 uint64_t serial;
 string nextId() { return instanceId + "-" + to_string(++serial); }
@@ -66,7 +69,7 @@ template<class T> string token(std::map<T, string>& ids, T key)
 }
 void projectChanged(void*, CuEvent event)
 {
-    if (event == CU_EVENT_PROJECT_CHANGED) { tracks.clear(); inserts.clear(); parts.clear(); project = nextId(); }
+    if (event == CU_EVENT_PROJECT_CHANGED) { tracks.clear(); inserts.clear(); parts.clear(); snapshots.clear(); audioIds.clear(); project = nextId(); }
 }
 bool editing() { return host->settingGetBool(host, "allowEdits", 0) == 1; }
 void requireEdit()
@@ -129,12 +132,116 @@ string param(CuInsert fx, int index, const CuParamInfo& info)
         ",\"steps\":" + to_string(info.stepCount) + ",\"read_only\":" + boolean(info.flags & 2) + "}";
 }
 
+string revisionFor(const string& part, const live::Events& content)
+{
+    if (!snapshots.count(part) && snapshots.size() >= 12) snapshots.erase(snapshots.begin());
+    auto& s = snapshots[part];
+    if (s.revision.empty() || s.content != content) s = {nextId(), content};
+    return s.revision;
+}
+string eventJson(const live::Event& e, int index)
+{
+    string out = "{\"index\":" + to_string(index);
+    if (e.kind == live::Kind::Other) return out + ",\"kind\":\"other\"}";
+    out += ",\"tick\":" + number(e.tick) + ",\"channel\":" + to_string(e.channel);
+    if (e.kind == live::Kind::Note)
+        return out + ",\"kind\":\"note\",\"pitch\":" + to_string(e.key) + ",\"duration\":" + number(e.duration) +
+            ",\"velocity\":" + to_string(e.value) + ",\"release_velocity\":" + to_string(e.release) + "}";
+    if (e.kind == live::Kind::CC) out += ",\"kind\":\"cc\",\"control\":" + to_string(e.key);
+    else out += ",\"kind\":\"bend\"";
+    return out + ",\"value\":" + to_string(e.value) + "}";
+}
+
+live::Events parseEvents(const Value& input, bool legacy)
+{
+    if (input.kind != Value::Arr || input.size() > (legacy ? 64 : 2048)) throw Error("Invalid event batch");
+    live::Events result;
+    for (const auto& n : input.a) {
+        int channel = indexOf(n, "channel", 16);
+        if (!channel) throw Error("Channel must be positive");
+        auto kind = legacy ? "note" : n["kind"].str();
+        double tick = n["tick"].num(-1);
+        if (kind == "note") {
+            int velocity = indexOf(n, "velocity", 127);
+            if (!velocity) throw Error("Velocity must be positive");
+            int release = n["release_velocity"].isNull() ? 64 : int(indexOf(n, "release_velocity", 127));
+            result.push_back({live::Kind::Note, tick, n["duration"].num(-1), int(indexOf(n,"pitch",127)),
+                              velocity, channel, release});
+        } else if (kind == "cc") {
+            result.push_back({live::Kind::CC, tick, 0, int(indexOf(n,"control",127)),
+                              int(indexOf(n,"value",127)), channel, 0});
+        } else if (kind == "bend") {
+            double v = n["value"].num(-9000);
+            if (!(v >= -8192 && v <= 8191 && std::floor(v) == v)) throw Error("Bad pitch bend");
+            result.push_back({live::Kind::Bend, tick, 0, 0, int(v), channel, 0});
+        } else throw Error("Unknown event kind");
+    }
+    return result;
+}
+
+string editEvents(const Value& a, const live::Part& p, const live::Events& before, const string& rev)
+{
+    const string mode = a["mode"].str(), scope = a["scope"].str();
+    bool preview = a["preview"].boolean(true);
+    if (mode != "append" && mode != "replace" && mode != "clear" && mode != "patch")
+        throw Error("Invalid MIDI edit mode");
+    if ((mode == "patch" || mode == "append") &&
+        (!a["scope"].isNull() || !a["channel"].isNull() || !a["control"].isNull() ||
+         !a["start_tick"].isNull() || !a["end_tick"].isNull()))
+        throw Error("Filters apply only to replace and clear");
+    if (mode != "patch" && a["indices"].size()) throw Error("Use patch for edits by event index");
+    if ((mode != "append" || !a["revision"].isNull()) && a["revision"].str() != rev)
+        throw Error("Missing or stale revision. Call midi_read_events again");
+    auto add = parseEvents(a["events"], false);
+    if ((mode == "clear" && !add.empty()) || ((mode == "append" || mode == "replace") && add.empty()))
+        throw Error("Use clear for deletion or provide events for append/replace");
+    std::vector<bool> remove(before.size());
+    if (mode == "patch") {
+        if (a["indices"].kind != Value::Arr || !a["indices"].size()) throw Error("Patch requires indices");
+        for (auto& v : a["indices"].a) {
+            double i = v.num(-1);
+            if (!(i >= 0 && i < before.size() && i == std::floor(i)) || remove[size_t(i)])
+                throw Error("Bad or duplicate event index");
+            if (before[size_t(i)].kind == live::Kind::Other) throw Error("Unsupported event in patch");
+            remove[size_t(i)] = true;
+        }
+    } else if (mode != "append") {
+        if (scope != "note" && scope != "cc" && scope != "bend" && scope != "all")
+            throw Error("Choose an explicit replacement scope");
+        int ch = a["channel"].isNull() ? 0 : int(indexOf(a,"channel",16));
+        int cc = a["control"].isNull() ? -1 : int(indexOf(a,"control",127));
+        double from = a["start_tick"].num(0), to = a["end_tick"].num(p.length);
+        bool range = !a["start_tick"].isNull() || !a["end_tick"].isNull();
+        if ((!a["start_tick"].isNull() && a["start_tick"].kind != Value::Num) ||
+            (!a["end_tick"].isNull() && a["end_tick"].kind != Value::Num) ||
+            !(from >= 0 && to > from && to <= p.length) || (cc >= 0 && scope != "cc") ||
+            (!a["channel"].isNull() && !ch)) throw Error("Invalid replacement filter");
+        auto matches = [&](auto& e) {
+            if (e.kind == live::Kind::Other) return scope == "all" && !range && !ch;
+            return (scope == "all" || (scope == "cc" && e.kind == live::Kind::CC) ||
+                    (scope == "note" && e.kind == live::Kind::Note) || (scope == "bend" && e.kind == live::Kind::Bend)) &&
+                   (!ch || e.channel == ch) && (cc < 0 || cc == e.key) &&
+                   (!range || (e.tick >= from && e.tick < to));
+        };
+        for (size_t i = 0; i < before.size(); ++i) remove[i] = matches(before[i]);
+        for (auto& e : add) if (!matches(e)) throw Error("Replacement event outside scope");
+    }
+    size_t count = std::count(remove.begin(), remove.end(), true);
+    if (!preview && mode != "append" && !a["confirm_remove"].boolean())
+        throw Error("Confirm removal explicitly after checking preview");
+    auto after = live::edit(host, p, before, remove, add, preview);
+    return "{\"preview\":" + boolean(preview) + ",\"verified\":" + boolean(!preview) +
+        ",\"remove_count\":" + to_string(count) + ",\"insert_count\":" + to_string(add.size()) +
+        ",\"result_count\":" + to_string(before.size() - count + add.size()) +
+        ",\"revision\":" + quote(revisionFor(a["part_id"].str(), after)) + "}";
+}
+
 string liveMidi(const Value& a, const std::vector<CuTrack>& list, CuTrack t)
 {
     auto op = a["op"].str();
     CuTrackInfo info{sizeof(CuTrackInfo)};
     if (!host->trackInfo(t, &info)) throw Error("Track list changed");
-    if (op == "insert_notes") {
+    if (op == "insert_notes" || (op == "edit_events" && !a["preview"].boolean(true))) {
         requireEdit();
         if (!(info.flags & CU_TRACK_SELECTED)) throw Error("Select the target track in Cubase");
     }
@@ -150,24 +257,27 @@ string liveMidi(const Value& a, const std::vector<CuTrack>& list, CuTrack t)
     for (const auto& p : current) {
         auto it = parts.find(p.identity());
         if (it == parts.end() || it->second != a["part_id"].str()) continue;
+        auto content = live::events(host, p);
+        if (op == "events" || op == "edit_events") {
+            auto revision = revisionFor(it->second, content);
+            if (op == "edit_events") return editEvents(a, p, content, revision);
+            if (!a["revision"].isNull() && a["revision"].str() != revision)
+                throw Error("Stale revision. Restart paging");
+            auto out = page(a, int(content.size()), [&](int i) { return eventJson(content[i], i); });
+            return "{\"revision\":" + quote(revision) + ",\"ppq\":480," + out.substr(1);
+        }
         if (op == "notes") {
-            auto content = live::notes(host, p);
+            std::erase_if(content, [](auto& e) { return e.kind != live::Kind::Note; });
             return page(a, int(content.size()), [&](int i) {
                 const auto& n = content[i];
                 return "{\"tick\":" + number(n.tick) + ",\"duration\":" + number(n.duration) +
-                    ",\"pitch\":" + to_string(n.pitch) + ",\"velocity\":" + to_string(n.velocity) +
+                    ",\"pitch\":" + to_string(n.key) + ",\"velocity\":" + to_string(n.value) +
                     ",\"channel\":" + to_string(n.channel) + "}";
             });
         }
-        const auto& input = a["notes"];
-        if (input.kind != Value::Arr || !input.size() || input.size() > 64) throw Error("Expected 1 to 64 notes");
-        std::vector<live::Note> batch;
-        for (const auto& n : input.a) {
-            int channel = indexOf(n, "channel", 16), velocity = indexOf(n, "velocity", 127);
-            if (!channel || !velocity) throw Error("Channel and velocity must be positive");
-            batch.push_back({n["tick"].num(-1), n["duration"].num(-1), int(indexOf(n, "pitch", 127)), velocity, channel});
-        }
-        live::insert(host, p, batch);
+        auto batch = parseEvents(a["notes"], true);
+        if (batch.empty()) throw Error("Expected 1 to 64 notes");
+        live::edit(host, p, content, std::vector<bool>(content.size()), batch, false);
         return "{\"inserted\":" + to_string(batch.size()) + ",\"verified\":true,\"part_id\":" + quote(a["part_id"].str()) + "}";
     }
     throw Error("Stale or mismatched part_id, refresh MIDI parts");
@@ -176,13 +286,13 @@ string liveMidi(const Value& a, const std::vector<CuTrack>& list, CuTrack t)
 string execute(const Value& a)
 {
     const auto op = a["op"].str();
-    if (op == "snapshot_prepare" || op == "snapshot_export") {
+    if (op == "snapshot_prepare" || op == "snapshot_export" || op == "audio_project") {
         requireEdit();
         if (!daw || !host->projectDir) throw Error("Project export unavailable");
         char dir[4096]{};
         int length = host->projectDir(dir, sizeof dir);
         if (length <= 0 || length >= int(sizeof dir)) throw Error("Open a saved project first");
-        if (op == "snapshot_prepare")
+        if (op == "snapshot_prepare" || op == "audio_project")
             return "{\"project\":" + quote(project) + ",\"directory\":" + quote(dir) + "}";
         if (a["project"].str() != project || a["directory"].str() != dir)
             throw Error("Project changed before MIDI export");
@@ -226,7 +336,35 @@ string execute(const Value& a)
         if (it != tracks.end() && it->second == a["track_id"].str()) { t = candidate; break; }
     }
     if (!t) throw Error("Stale track_id, refresh tracks");
-    if (op == "parts" || op == "notes" || op == "insert_notes") return liveMidi(a, list, t);
+    if (op == "parts" || op == "notes" || op == "insert_notes" || op == "events" || op == "edit_events") return liveMidi(a, list, t);
+    if (op == "audio_events" || op == "audio_command") {
+        CuTrackInfo info{sizeof(CuTrackInfo)};
+        if (!host->trackInfo(t, &info) || info.type != CU_TRACK_AUDIO) throw Error("Select a direct audio track");
+        int index = int(std::find(list.begin(), list.end(), t) - list.begin());
+        auto audio = live::audioEvents(host, index, int(list.size()));
+        if (op == "audio_events") return page(a, int(audio.size()), [&](int i) {
+            const auto& e = audio[i];
+            return "{\"event_id\":" + quote(token(audioIds, e.identity())) +
+                ",\"native_start\":" + number(e.start) + ",\"native_length\":" + number(e.length) +
+                ",\"native_offset\":" + number(e.offset) + ",\"timebase\":" + to_string(e.timebase) +
+                ",\"selected\":" + boolean(e.selected) + ",\"target\":" + boolean(e.target) + "}";
+        });
+        auto action = a["action"].str();
+        bool execute = a["confirm_current_selection"].boolean(false);
+        for (auto& e : audio) {
+            auto id = audioIds.find(e.identity());
+            if (id == audioIds.end() || id->second != a["event_id"].str()) continue;
+            if (!execute) return "{\"registered\":" + boolean(live::audioCommand(host, action, false)) +
+                ",\"target_selected\":" + boolean(e.target) + ",\"executed\":false}";
+            requireEdit();
+            if (!e.target || !(info.flags & CU_TRACK_SELECTED))
+                throw Error("Select only the target audio track and its event");
+            if (!live::audioCommand(host, action, true))
+                throw Error("Audio command unavailable. Check Sample Editor focus and selection");
+            return "{\"command_accepted\":true,\"scope\":\"current Cubase editor selection\",\"verified\":false}";
+        }
+        throw Error("Stale audio event. Refresh vocal_list_events");
+    }
     if (op == "selection") {
         requireEdit();
         CuTrackInfo info{sizeof(CuTrackInfo)};
@@ -293,7 +431,7 @@ string execute(const Value& a)
 
 // One local client, one bounded request per connection. Nonblocking I/O on a
 // message-only window avoids worker shutdown races and waits on the audio path.
-constexpr DWORD maxRequest = 8192, maxReply = 256 * 1024;
+constexpr DWORD maxRequest = 256 * 1024, maxReply = 256 * 1024;
 constexpr wchar_t windowClass[] = L"Cubays.MCP.0.1";
 HWND window;
 HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -378,10 +516,10 @@ void poll()
         return;
     }
     if (!bytes || state == State::Replied) return;
-    char buf[maxRequest];
+    std::vector<char> buf(bytes);
     DWORD read = 0;
-    if (!ReadFile(pipe, buf, sizeof buf, &read, nullptr) || !read) { reset(); return; }
-    pending.assign(buf, read);
+    if (!ReadFile(pipe, buf.data(), bytes, &read, nullptr) || !read) { reset(); return; }
+    pending.assign(buf.data(), read);
     state = State::Queued;
     host->postToUi(host, dispatch, nullptr);
 }
@@ -406,7 +544,7 @@ void stop()
     subscription = 0;
     tracks.clear();
     inserts.clear();
-    parts.clear();
+    parts.clear(); snapshots.clear(); audioIds.clear();
     host = nullptr;
     daw = nullptr;
 }

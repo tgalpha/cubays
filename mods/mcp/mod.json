@@ -1,7 +1,7 @@
 {
   "id": "cubays-mcp",
   "name": "Cubays MCP",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": {
     "en": "Local MCP bridge for tracks, transport, MIDI and insert parameters. Editing is disabled by default.",
     "zh": "本机 MCP 接口，提供轨道、走带、MIDI 和插入效果控制。默认仅读。"

@@ -24,6 +24,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field
 
 import midi_files as midi
+import vocals
 
 mcp = FastMCP("Cubays")
 PIPE = r"\\.\pipe\cubays-mcp-v1"
@@ -36,7 +37,7 @@ Transport = Literal["play", "stop", "record", "toggle_cycle", "return_to_zero", 
 Selection = Literal["quantize", "quantize_lengths", "transpose_up", "transpose_down", "legato", "fixed_lengths"]
 
 
-_READS = {"status", "tracks", "inserts", "parameters", "snapshot_prepare", "parts", "notes"}
+_READS = {"status", "tracks", "inserts", "parameters", "snapshot_prepare", "parts", "notes", "events", "audio_events", "audio_project"}
 _TRANSIENT = {winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PIPE_BUSY, winerror.ERROR_BROKEN_PIPE,
               winerror.ERROR_NO_DATA, winerror.ERROR_PIPE_NOT_CONNECTED}
 
@@ -66,10 +67,10 @@ def call(op: str, **args) -> dict[str, object]:
 
 def _exchange(pipe, op, args):
     request = json.dumps(dict(op=op, expires=ticks() + 4000, **args), allow_nan=False).encode()
-    if len(request) > 8192:
+    if len(request) > 256 * 1024:
         raise ValueError("Request too large")
     win32file.WriteFile(pipe, request)
-    dialogs = op == "snapshot_export" or args.get("action") in ("midi_import", "midi_export")
+    dialogs = op in ("snapshot_export", "audio_command") or args.get("action") in ("midi_import", "midi_export")
     deadline = time.monotonic() + (120 if dialogs else 6)
     while time.monotonic() < deadline:
         _, size, _ = win32pipe.PeekNamedPipe(pipe, 0)
@@ -162,6 +163,130 @@ def midi_insert_notes(track_id: str, part_id: str,
     Requires editing permission. Each batch is one undo command. Check midi_read_notes on failure."""
     return call("insert_notes", track_id=track_id, part_id=part_id,
                 notes=[n.model_dump() for n in notes])
+
+
+class NoteEvent(LiveNote):
+    kind: Literal["note"]
+    release_velocity: midi.Byte = 64
+
+
+class ControlEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["cc"]
+    tick: Annotated[float, Field(ge=0)]
+    control: midi.Byte
+    value: midi.Byte
+    channel: midi.Channel = 1
+
+
+class BendEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["bend"]
+    tick: Annotated[float, Field(ge=0)]
+    value: Annotated[int, Field(ge=-8192, le=8191)]
+    channel: midi.Channel = 1
+
+
+@mcp.tool()
+def midi_read_events(track_id: str, part_id: str, offset: Offset = 0, limit: Limit = 64,
+                     revision: str | None = None) -> dict[str, object]:
+    """Read live notes (incl. release velocity), CC, pedal CC64 and signed pitch bends.
+    Use midi_list_parts first. Pass returned revision when paging and editing. Index is valid only
+    for this revision. 480 PPQ relative to part origin. Other event types are counted as 'other'."""
+    return call("events", **locals())
+
+
+@mcp.tool()
+def midi_write_events(track_id: str, part_id: str, mode: Literal["append", "replace", "clear", "patch"],
+                      events: Annotated[list[NoteEvent | ControlEvent | BendEvent], Field(max_length=2048)] | None = None,
+                      revision: str | None = None, scope: Literal["note", "cc", "bend", "all"] | None = None,
+                      channel: midi.Channel | None = None, control: midi.Byte | None = None,
+                      start_tick: float | None = None, end_tick: float | None = None,
+                      indices: Annotated[list[Offset], Field(max_length=2048)] | None = None,
+                      preview: bool = True, confirm_remove: bool = False) -> dict[str, object]:
+    """Edit an existing live MIDI part with one undo. Stop transport and select only its track.
+    Preview by default. Commit with preview=false. For any removal also supply a fresh revision
+    from midi_read_events and confirm_remove=true. append adds. replace/clear require scope and
+    optionally channel, CC control or half-open [start_tick,end_tick) by onset. Unfiltered all
+    removes EVERY event, including 'other'. patch deletes the specified indices and adds events.
+    Notes, CC (64 sustain: 127 down, 0 up), bend (-8192..8191, zero center). Times in 480 PPQ.
+    Do not send read-only index fields in events. Re-read before retrying an uncertain result."""
+    if mode in ("append", "patch") and any(x is not None for x in (scope, channel, control, start_tick, end_tick)):
+        raise ValueError("Filters apply only to replace and clear")
+    if mode != "patch" and indices is not None:
+        raise ValueError("Use patch for edits by event index")
+    if mode != "append" and not revision:
+        raise ValueError("Use midi_read_events to get the current revision first")
+    return call("edit_events", track_id=track_id, part_id=part_id, mode=mode, revision=revision,
+                scope=scope, channel=channel, control=control, start_tick=start_tick, end_tick=end_tick,
+                indices=indices or [], preview=preview, confirm_remove=confirm_remove,
+                events=[e.model_dump() for e in events or []])
+
+
+AudioCommand = Literal[
+    "open_editor", "open_lower_editor", "pitch_reference", "pitch_quantize", "pitch_bypass", "pitch_snap",
+    "pitch_extract_midi", "pitch_reanalyze", "pitch_reset", "pitch_curve_reset", "warp_reset",
+    "warp_bypass", "warp_from_hitpoints", "warp_quantize_toggle", "warp_copy", "warp_paste", "warp_tool",
+]
+
+
+@mcp.tool()
+def vocal_list_events(track_id: str, offset: Offset = 0, limit: Limit = 32) -> dict[str, object]:
+    """List direct audio events on an audio track. Event IDs expire after moves or project changes.
+    Native positions are unconverted host values. No inference of a WAV filename or clip contents.
+    For commands select just the intended track and event in Cubase and verify target=true."""
+    return call("audio_events", **locals())
+
+
+@mcp.tool()
+def vocal_editor_command(track_id: str, event_id: str, action: AudioCommand,
+                         confirm_current_selection: bool = False) -> dict[str, object]:
+    """Check registration by default. With explicit confirmation run ONE Cubase command on the
+    CURRENT EDITOR SELECTION, not an addressed VariAudio segment. Ensure focus and clip first.
+    pitch_reference toggles MIDI reference display. pitch_quantize uses Cubase settings.
+    warp_copy/paste use Cubase's marker clipboard. Toggle commands are not setters. Reanalysis,
+    resets and paste may discard edits. Command acceptance does not prove the result.
+    No automatic application of vocal_plan. Check the Sample Editor before repeating."""
+    return call("audio_command", **locals())
+
+
+@mcp.tool()
+def vocal_sources(folder: Literal["exchange", "project"] = "exchange", offset: Offset = 0,
+                  limit: Limit = 64) -> dict[str, object]:
+    """List local audio for analysis. Exchange defaults to Documents/Cubays Vocals.
+    Project uses saved project's Audio directory and requires host editing permission.
+    These are original audio files, not rendered Cubase event edits or VariAudio data."""
+    root = vocals.directory(folder, call)
+    names = sorted(p.name for p in root.iterdir() if p.suffix.lower() in vocals.extensions
+                   and p.is_file() and not p.is_symlink() and p.resolve().parent == root)
+    return dict(directory=str(root), total=len(names), items=names[offset:offset+limit])
+
+
+@mcp.tool()
+def vocal_analyze(source: vocals.Audio, offset: Offset = 0, limit: Limit = 64) -> dict[str, object]:
+    """Analyze a mono vocal window locally (up to 90 s). Return voiced regions with fractional
+    MIDI pitch, seconds relative to window, periodicity confidence and pitch spread. Use a dry
+    isolated voice, not a mix. No changes to Cubase. These are estimates, not native segments."""
+    sound, segments = vocals.analyze(source, call)
+    return dict(total=len(segments), duration=sound.duration, items=segments[offset:offset+limit])
+
+
+@mcp.tool()
+def vocal_plan(source: vocals.Audio, guide: vocals.Guide, offset: Offset = 0, limit: Limit = 64,
+               render_preview: bool = False) -> dict[str, object]:
+    """Suggest pitch and timing edits, 480 PPQ. Supply BPM and project start_tick of each audio
+    window. Optional step tempo changes, one melody reference (audio, live MIDI part or MIDI file),
+    backing MIDI parts or backing_audio stem, scale and chord pitch classes (C=0), grid_ticks.
+    Targets are ideal, applied
+    shift_cents/move_ms are strength-limited. Review flagged segments. render_preview writes a NEW
+    independent mono Praat audition of the entire window to exchange. Does not modify Cubase."""
+    sound, segments = vocals.analyze(source, call)
+    rows = vocals.plan(segments, source, guide, call, sound.duration)
+    result = dict(total=len(rows), items=rows[offset:offset+limit], ppq=480, project_modified=False,
+                  review_count=sum(bool(r["review"]) for r in rows))
+    if render_preview:
+        result["preview_file"] = vocals.preview(sound, rows, call)
+    return result
 
 
 @mcp.tool()

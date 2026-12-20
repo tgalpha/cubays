@@ -5,13 +5,14 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <algorithm>
 
 namespace {
 CuTrack track = reinterpret_cast<CuTrack>(1);
 CuInsert fx = reinterpret_cast<CuInsert>(2);
 int watches, gesture;
 double gain = .25;
-bool bypass, edits, dropNext, reload;
+bool audioMode, bypass, edits, dropNext, reload;
 CuEventFn eventFn;
 void* eventData;
 
@@ -24,7 +25,7 @@ struct Block {
     template<class T> void set(int offset, T value) { std::memcpy(data + offset, &value, sizeof value); }
     void table(int offset, int rva) { set(offset, reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + rva); }
 };
-Block project, root, collection, link, node, entries, entry, event, midiTrack, list, clip, part, cc, notes[128];
+Block project, root, collection, link, node, entries, entry, event, midiTrack, list, clip, part, cc, notes[4096];
 Block* active = &project;
 int noteCount;
 void prepareMidi()
@@ -42,22 +43,43 @@ void prepareMidi()
     clip.set(0x48, 3840.0); clip.set(0x50, 1920.0); clip.set(0x58, &part);
     part.table(0, 0x5f36dd8); part.set(0x30, &root); part.set(0x68, 1);
     part.table(0x98, 0x5f3fdd8); part.set(0xa8, 1); part.set(0xb0, &cc);
-    cc.table(0, 0x5f345a8);
+    cc.table(0, 0x5f345a8); cc.set(0x68, 0.5);
 }
-bool submit(const live::Note* batch, int count)
+bool submit(const live::Event* removed, int count, const live::Event* batch, int added)
 {
-    require(edits && noteCount + count <= int(std::size(notes)));
-    for (int i = 0; i < count; ++i) {
-        auto& n = batch[i];
-        auto& obj = notes[noteCount];
-        (noteCount ? notes[noteCount-1] : cc).set(0x10, &obj);
-        obj.table(0, 0x5f32868); obj.set(0x58, n.tick); obj.set(0xb8, n.duration);
-        obj.set(0x62, short(n.pitch)); obj.set(0x60, static_cast<unsigned char>(n.channel - 1));
-        obj.set(0x68, n.velocity <= 64 ? n.velocity / 128.0 : .5 + (n.velocity - 64) / 126.0);
-        ++noteCount;
+    require(edits && noteCount + added <= int(std::size(notes)));
+    std::vector<Block*> remaining;
+    auto get = [](Block& block, int offset) {
+        Block* p;
+        std::memcpy(&p, block.data + offset, sizeof p);
+        return p;
+    };
+    for (auto* old = get(part, 0xb0); old; old = get(*old, 0x10)) {
+        bool keep = true;
+        for (int i = 0; i < count; ++i) if (removed[i].handle == uintptr_t(old)) keep = false;
+        if (keep) remaining.push_back(old);
     }
-    part.set(0xa8, noteCount + 1);
+    for (int i = 0; i < added; ++i) {
+        const auto& e = batch[i];
+        auto& obj = notes[noteCount++];
+        bool bend = e.kind == live::Kind::Bend;
+        obj.table(0, bend ? 0x5f345a8 : e.kind == live::Kind::Note ? 0x5f32868 : 0x5f33fe8);
+        obj.set(0x58, e.tick); obj.set(0xb8, e.duration); obj.set(0x70, e.release);
+        obj.set(0x62, short(e.key)); obj.set(0x60, static_cast<unsigned char>(e.channel - 1));
+        obj.set(0x68, bend ? .5 + e.value / (e.value <= 0 ? 16384.0 : 16382.0) :
+                e.value <= 64 ? e.value / 128.0 : .5 + (e.value - 64) / 126.0);
+        remaining.push_back(&obj);
+    }
+    part.set(0xa8, int(remaining.size()));
+    part.set(0xb0, remaining.empty() ? nullptr : remaining.front());
+    for (size_t i = 0; i < remaining.size(); ++i)
+        remaining[i]->set(0x10, i + 1 < remaining.size() ? remaining[i+1] : nullptr);
     return true;
+}
+bool command(const char* id, bool execute)
+{
+    require(audioMode && (!execute || edits));
+    return !std::strcmp(id, "pitch_quantize") || !std::strcmp(id, "warp_copy");
 }
 int run(const char* action)
 {
@@ -79,7 +101,8 @@ int main(int argc, char** argv)
     prepareMidi();
     h.resolve = [](const char* key) -> void* {
         if (!std::strcmp(key, "gProject")) return &active;
-        if (!std::strcmp(key, "test.insert")) return reinterpret_cast<void*>(&submit);
+        if (!std::strcmp(key, "test.audio")) return reinterpret_cast<void*>(&command);
+        if (!std::strcmp(key, "test.edit")) return reinterpret_cast<void*>(&submit);
         return nullptr;
     };
     h.projectDir = [](char* buf, int n) {
@@ -103,7 +126,7 @@ int main(int argc, char** argv)
     h.activeTrack = [] { return track; };
     h.trackInfo = [](CuTrack t, CuTrackInfo* info) {
         require(t == track && info->structSize == sizeof *info);
-        info->type = CU_TRACK_INSTRUMENT;
+        info->type = audioMode ? CU_TRACK_AUDIO : CU_TRACK_INSTRUMENT;
         info->flags = CU_TRACK_SELECTED | CU_TRACK_ENABLED | CU_TRACK_HAS_INSERTS;
         return 1;
     };
@@ -150,6 +173,16 @@ int main(int argc, char** argv)
                 char cmd;
                 if (!ReadFile(input, &cmd, 1, &bytes, nullptr) || !bytes || cmd == 'e') break;
                 if (cmd == 'r') reload = true;
+                else if (cmd == 'a') {
+                    audioMode = !audioMode;
+                    event.table(0, audioMode ? 0x5f99368 : 0x5fb6920);
+                    midiTrack.table(0, audioMode ? 0x5f99ba0 : 0x607ad80);
+                    clip.table(0, audioMode ? 0x5f8d818 : 0x5f368d0);
+                    clip.set(0x30, int(audioMode));
+                    clip.set(0x60, 2.0); clip.set(0x68, 5.0);
+                    std::puts("changed");
+                    std::fflush(stdout);
+                }
                 else if (cmd == 's' || cmd == 'm' || cmd == 'u' || cmd == 'n') {
                     part.set(0x68, cmd == 's' ? 2 : 1); // shared part
                     clip.set(0x48, cmd == 'm' ? 4800.0 : 3840.0); // moved since listing

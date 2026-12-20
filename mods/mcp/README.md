@@ -1,12 +1,19 @@
-# Cubays MCP 0.2.0
+# Cubays MCP 0.3.0
 
 Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 ## 本机安装
 
+0.3.0 新增工程内 MIDI 事件编辑与[人声校正接口及需求](VOCAL.zh-CN.md)。从旧版升级时也需要在 mod 目录中执行以下命令，
+以更新独立 Python 环境的音频依赖，再重启客户端的 cubays MCP 服务。此前开启过编辑权限的用户请在首次试用前核对权限。
+
+```powershell
+& "$env:LOCALAPPDATA\Cubays\mcp-env\Scripts\python.exe" -m pip install -r requirements.txt
+```
+
 1. 退出 Cubase，运行本分支新构建的 `installer/out/Cubays-Setup-1.0.0-cubase15-preview.exe`。
    旧预览版没有 `cubays.daw` 服务，无法发送走带和 MIDI 命令。15 和 16 共用这一套 Cubays 运行库。
-2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.2.0.zip`。
+2. 在工程的 **下部区域 → Mods → Install .zip** 中安装 `installer/out/cubays-mcp-0.3.0.zip`。
    也可在 Cubase 关闭时将压缩包直接解压到 `%APPDATA%\Cubays\mods`，使 `cubays-mcp\mod.json` 位于其下。
 3. 打开 **下部区域 → Mods → Cubays MCP 齿轮**。在编辑权限开关下方滚动阅读 **MCP 配置教程**。
    首次安装按教程准备独立 Python 环境并运行 `configure.py`，关掉设置窗口再打开。
@@ -46,6 +53,13 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 | `midi_list_parts` | 列出指定 MIDI 或乐器轨上的已有片段，返回片段 ID、工程起点、长度和事件总数 |
 | `midi_read_notes` | 直接读取片段内的音符，返回相对起点、时长、音高、力度和通道 |
 | `midi_insert_notes` | 在已有片段中追加 1 至 64 个音符，按批次提交一次原生编辑命令，写后读回核对 |
+| `midi_read_events` | 分页读取音符、释放力度、CC、弯音、其他事件占位与版本 |
+| `midi_write_events` | 原地追加、修改、删除、替换或清空。默认预览 |
+| `vocal_list_events` | 读取音轨上直接音频事件及选中状态 |
+| `vocal_editor_command` | 检查或执行指定 VariAudio、AudioWarp 及编辑器命令 |
+| `vocal_sources` | 列出交换目录或已保存工程 Audio 目录中的可分析文件 |
+| `vocal_analyze` | 本地检测人声发声段、音高、周期性与波动 |
+| `vocal_plan` | 结合参考旋律、和弦、调式、伴奏推断并可生成独立 WAV 试听，不更改工程 |
 | `midi_edit_selection` | 选中一条 MIDI 或乐器轨和待编辑片段，指定 `track_id` 和 `transpose_up`、`transpose_down`、`quantize`、`quantize_lengths`、`legato` 或 `fixed_lengths` |
 | `midi_snapshot` | 让 Cubase 写出当前工程 MIDI，复制到交换目录，返回文件名、轨道名及每拍 tick 数 |
 | `midi_files` | 列出交换目录和可用 MIDI 文件 |
@@ -60,7 +74,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 ## 直接写入工程中的 MIDI 片段
 
-0.2.0 提供 16 个工具。升级后若客户端仍显示 13 个工具，请重启客户端的 Cubays MCP 服务并刷新工具列表。
+0.3.0 提供 23 个工具。升级后若客户端仍显示旧工具列表，请重启客户端的 Cubays MCP 服务并刷新工具列表。
 以下流程完全在 Cubase 中完成，不生成、导出或导入 MIDI 文件。
 
 1. 停止走带，单选目标 MIDI 或乐器轨。需要一个已有的普通 MIDI 片段，可以是空片段。
@@ -89,7 +103,58 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 
 仅支持 15.0.20.226 的音乐时间基准，使用了该版本的内部接口，建议先在副本上测试。
 共享、起点偏移或带不支持标记的片段不能写入。移动或调整片段长度、切换工程、重载后请重新获取 ID。
-目前不提供创建片段、删除或替换单个已有音符的接口。
+创建新片段仍需在 Cubase 中完成。已有片段的编辑见下节。
+
+## 工程内替换、清空、踏板和弯音
+
+`midi_read_events` 输入 `track_id`、`part_id`，分页使用 `offset`、`limit`。第一页返回 `revision`，
+后续页传回同一版本。事件的 `index` 只在这个版本有效。片段被改动、缓存被淘汰、切换工程或重载后需重新读取。
+只要使用删除或替换，先执行预览，核对 `remove_count`、`insert_count` 与 `result_count`，
+再用原参数和版本提交，明确设置 `preview=false` 和 `confirm_remove=true`。追加只需将 `preview` 设为 false。
+
+| `midi_write_events` 模式 | 行为 |
+|---|---|
+| `append` | 添加新事件。可附带版本限制。已存在同通道同种 CC 或弯音的同一时刻点时拒绝 |
+| `patch` | 删除 `indices` 列出的音符或控制事件，再插入 `events`。只删除时省略 events。修改单个事件时不要把只读 index 放进新事件 |
+| `replace` | 清除指定范围，并写入新事件。新事件必须在指定范围内 |
+| `clear` | 仅移除指定范围的事件，保留片段本身 |
+
+`replace` 与 `clear` 必须显式指定 `scope`，可选 `note`、`cc`、`bend`、`all`。
+可按 `channel` 限制通道，CC 还可按 `control` 限制编号。时间范围 `[start_tick, end_tick)` 按起音位置筛选，
+不会裁剪跨界音符。**不带过滤条件的 all 会删除全部事件，包括只标为 other 的事件。**
+只有整段清空或整段替换才包括 other。重建音符只写入列出的字段，不能保留原音符的独立表情、发音法等额外属性。
+单批最多写 2048 个事件、移除 16384 个事件，请求体还须小于等于 256 KiB。整批提交一次原生编辑命令，读回核对受支持的事件字段。
+
+### 追加音符、延音踏板和弯音
+
+```json
+{
+  "track_id":"…","part_id":"…","mode":"append","preview":true,
+  "events":[
+    {"kind":"note","tick":0,"duration":360,"pitch":60,"velocity":92,"release_velocity":48,"channel":1},
+    {"kind":"cc","tick":0,"control":64,"value":127,"channel":1},
+    {"kind":"bend","tick":120,"value":2048,"channel":1},
+    {"kind":"bend","tick":340,"value":0,"channel":1},
+    {"kind":"cc","tick":480,"control":64,"value":0,"channel":1}
+  ]
+}
+```
+
+音符释放力度默认 64。CC 编号和值均为 0 至 127，CC64 大于等于 64 为踏板踩下。
+弯音范围为 −8192 至 8191，0 回中，对应半音数取决于接收乐器。写入时自行安排松踏板及弯音回中点。
+
+### 预览替换第一拍的踏板曲线
+
+```json
+{
+  "track_id":"…","part_id":"…","revision":"…","mode":"replace","scope":"cc",
+  "channel":1,"control":64,"start_tick":0,"end_tick":480,
+  "events":[{"kind":"cc","tick":0,"control":64,"value":127},{"kind":"cc","tick":470,"control":64,"value":0}]
+}
+```
+
+预览整段清空可传入 `{"track_id":"…","part_id":"…","revision":"…","mode":"clear","scope":"all"}`。
+修改已有音符时，先用 `midi_read_events` 取完整字段，更新需要修改的值，删掉只读 index 后作为新事件传入 patch。
 
 ## MIDI 文件交换示例
 
@@ -122,6 +187,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 ## 构建和实测
 
 在仓库根目录运行以下 PowerShell 命令。需要 MSVC、CMake、Inno Setup 6 和 Python 3.11。
+如已安装指定版本，可单独用 `build/mcp-env/Scripts/python.exe mods/mcp/test_native15.py` 检查宿主文件及本机命令目录，不启动 Cubase。
 模拟宿主使用独立的测试管道，通过 MCP 客户端验证实际 DLL 的接口、反复卸载与重载、断线重连和旧 ID 失效。
 
 ```powershell
@@ -134,6 +200,7 @@ Windows x64 · Cubase 15.0.20.226 · Cubays API 4 · 本机 stdio
 单独使用压缩包时，可将其中的 `server.py`、`midi_files.py` 和 `requirements.txt` 放在同一可信目录，
 用独立 Python 环境安装依赖，并将其 python.exe 和 server.py 的完整路径分别作为客户端的 command 和首个参数。
 
-本机验证包括 27 条可见轨道、三个 VST3 插件的参数读取、旁通状态的 PingPongDelay 参数写入和恢复、
+0.3.0 的新编辑功能已用隔离宿主和合成音频验证。未在实际工程中测试删除、替换、CC、弯音和人声编辑命令。首次验证请使用可丢弃的副本。
+此前本机验证包括 27 条可见轨道、三个 VST3 插件的参数读取、旁通状态的 PingPongDelay 参数写入和恢复、
 播放、停止、前后移动小节、回零。独立工程导入两音符及一条 CC，完成快照回读、选区升降半音及再次回读。
 旁通切换仅在模拟宿主中验证。未实测录音、循环、定位器、所有 MIDI 编辑命令或所有第三方插件。
