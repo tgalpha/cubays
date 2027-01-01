@@ -135,9 +135,21 @@ bool validPathSegment(const std::string& segment);
 
 using MoveDirFn = std::function<bool(const std::wstring& from, const std::wstring& to)>;
 
+// How long a folder move or delete keeps trying while it is refused for a file or folder that is open (access denied, a
+// sharing or lock violation): a scanner (anti-virus, the search indexer) briefly opens files that were just written, and a
+// folder with an open file in it cannot be renamed. A folder that stays in use (a loaded DLL) still fails, after this long.
+inline constexpr unsigned kFsBusyRetryMs = 500;
+
+// MoveFileExW (no flags) for a mod folder, tried again within kFsBusyRetryMs while it is refused as in use. The default
+// mover of swapStagedFolder, removeModFolder and the staging step of installZipTo. GetLastError() is the last refusal.
+bool moveDirRetrying(const std::wstring& from, const std::wstring& to);
+
 // Moves `staged` into `live`, parking any existing `live` under `<modsRoot>\.trash`
 // so a failure can roll back. If rollback fails, sets `*rollbackFailed = true` and
 // fills `*error` with the `.trash` path where the previous mod folder remains.
+// A `live` that cannot be renamed and holds a program (*.exe, which may be running
+// with the folder as its working directory) has its files moved one by one instead,
+// with the same all or nothing result.
 bool swapStagedFolder(const std::wstring& modsRoot, const std::wstring& staged, const std::wstring& live,
                       std::string* error = nullptr, bool* rollbackFailed = nullptr,
                       const MoveDirFn& moveFn = {});
@@ -149,7 +161,9 @@ InstallZipResult installZipTo(const std::wstring& zipPath, const std::wstring& m
                               const InstallZipOptions& opts = {});
 
 // Moves `modsRoot\.staging\<id>` into `modsRoot\<id>` (called at startup before
-// discovery). Returns the number of staged mods applied; invokes `onEntry` (if
+// discovery), and deletes what earlier installs and uninstalls left in `.trash` (a
+// program that was still running; a successful installZipTo does the same).
+// Returns the number of staged mods applied; invokes `onEntry` (if
 // provided) for each attempted entry with (id, applied, detail). A staged folder without a parseable mod.json naming
 // that id (a partial extraction) is deleted instead (applied = false); unfinished `.<id>.tmp` folders are deleted.
 int applyStagedInstallsIn(const std::wstring& modsRoot,

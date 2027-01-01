@@ -1,6 +1,7 @@
 // Core services (service.h): the registry behind CuHost::service and its lifecycle calls.
 #include <windows.h>
 #include <cubays/cubays.h>
+#include "hooks.h"
 #include "log.h"
 #include "runtime.h"
 #include "service.h"
@@ -83,7 +84,19 @@ const Env& env()
 const void* query(const CuHost* self, const char* name, uint32_t abiVersion)
 {
     if (!onUiThread()) return nullptr;      // before anything else: the registry is the UI thread's alone
+    // The Cubase 15 profile only covers the internals and DAW services.
+    if (hooks::host().cubase15 && (!name || (strcmp(name, CU_SVC_INTERNALS_NAME) && strcmp(name, CU_SVC_DAW_NAME))))
+        return nullptr;
     return registry().query(env(), self, name, abiVersion);
+}
+
+void modBeginUnload(const std::string& modId)
+{
+    Registry& r = registry();
+    for (const Desc* d : r.readyInInitOrder()) {
+        if (!d->onModBeginUnload) continue;
+        callCore("service mod begin unload", [&] { d->onModBeginUnload(modId); });
+    }
 }
 
 void modDisconnect(const std::string& modId, bool faulted)

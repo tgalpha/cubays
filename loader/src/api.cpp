@@ -23,6 +23,7 @@
 #include "hooks.h"
 #include "i18n.h"
 #include "json.h"
+#include "kept_walk.h"
 #include "keycmd.h"
 #include "log.h"
 #include "manager.h"
@@ -36,6 +37,7 @@
 #include "runtime.h"
 #include "safestart.h"
 #include "service.h"
+#include "settingsfile.h"
 #include "settings.h"
 #include "settingtext.h"
 #include "skinext.h"
@@ -103,6 +105,7 @@ void apiPostToUi(const CuHost* self, void (*fn)(void*), void* ctx)
     Table* t = tableOf(self);
     HMODULE m = t ? t->module.load() : nullptr;
     if (!fn || !m) return;                 // unknown caller or unloaded build
+    hooks::enableStartHooks(t->id);        // its hooks are active before the core may call it
     postToUi([fn, ctx] { fn(ctx); }, m);   // dropped if that build is gone by then
 }
 
@@ -140,43 +143,11 @@ std::wstring settingsPath(const std::string& id)
 // it, or a passing read error (or a hand edit gone wrong) would erase the user's values.
 bool readSettings(const std::string& id, std::map<std::string, std::string>& r)
 {
-    r.clear();
-    std::wstring path = settingsPath(id);
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;   // no file yet
-        settingsWarn(id, "settings file cannot be opened - left untouched");
-        return false;
+    switch (settingsfile::load(settingsPath(id), r)) {
+    case settingsfile::Load::Unopenable: settingsWarn(id, "settings file cannot be opened - left untouched"); return false;
+    case settingsfile::Load::NotObject:  settingsWarn(id, "settings file is not a JSON object - left untouched"); return false;
+    default: return true;           // read, or no file yet
     }
-    std::ostringstream ss; ss << f.rdbuf();
-    std::string text = ss.str();
-    if (text.find_first_not_of(" \t\r\n") == std::string::npos) return true;
-    json::Value v; std::string err;
-    if (!json::parse(text, v, err) || v.kind != json::Value::Obj) {
-        settingsWarn(id, "settings file is not a JSON object - left untouched");
-        return false;
-    }
-    for (auto& [k, x] : v.o) {
-        if (x.kind == json::Value::Str) r[k] = x.s;
-        else if (x.kind == json::Value::Bool) r[k] = x.b ? "true" : "false";
-        else if (x.kind == json::Value::Num) { char b[64]; snprintf(b, sizeof b, "%.17g", x.n); r[k] = b; }
-    }
-    return true;
-}
-
-std::string jsonEscape(const std::string& s)
-{
-    std::string o;
-    for (char c : s) {
-        switch (c) {
-        case '"': o += "\\\""; break; case '\\': o += "\\\\"; break;
-        case '\n': o += "\\n"; break; case '\r': o += "\\r"; break; case '\t': o += "\\t"; break;
-        default:
-            if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-            else o += c;
-        }
-    }
-    return o;
 }
 
 // Per-mod settings cache keyed by mod id, validated on every read against the file's size and last-write time
@@ -238,19 +209,8 @@ bool settingSetFor(const std::string& id, const std::string& key, const std::str
     std::map<std::string, std::string> s;
     if (!readSettings(id, s)) return false;
     s[key] = value;
-    std::wstring path = settingsPath(id), tmp = path + L".tmp";
-    bool ok = false;
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f << "{\n";
-        size_t i = 0;
-        for (auto& [k, v] : s) f << "  \"" << jsonEscape(k) << "\": \"" << jsonEscape(v) << "\"" << (++i < s.size() ? ",\n" : "\n");
-        f << "}\n";
-        f.flush();
-        ok = f.good();
-    }
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp.c_str());
+    std::wstring path = settingsPath(id);
+    if (!settingsfile::save(path, s)) {
         CU_LOGW("settings: could not write %ls", path.c_str());
         return false;
     }
@@ -286,12 +246,20 @@ bool parseSettingEntry(const std::string& id, size_t index, const json::Value& e
     else if (type == "choice") p.type = CU_SETTING_CHOICE;
     else if (type == "int") p.type = CU_SETTING_INT;
     else if (type == "text") p.type = CU_SETTING_TEXT;
+    else if (type == "button") p.type = CU_SETTING_BUTTON;
     else { settingsWarn(id, where + " has unknown type \"" + type + "\" - skipped"); return false; }
 
     textPair(e["label"], p.labelEn, p.labelZh, kMaxLabelBytes);
     textPair(e["hint"], p.hintEn, p.hintZh, kMaxHintBytes);
     if (p.labelEn.empty()) p.labelEn = !p.labelZh.empty() ? p.labelZh : p.key;
     if (p.hintEn.empty()) p.hintEn = p.hintZh;
+    if (p.type == CU_SETTING_BUTTON) return true;
+    if (p.type == CU_SETTING_CHOICE && e["liveOptions"].b) {       // the mod supplies the options while it runs
+        p.type = CU_SETTING_LIST;
+        textPair(e["empty"], p.unitsEn, p.unitsZh, kMaxLabelBytes);
+        if (p.unitsEn.empty()) p.unitsEn = p.unitsZh;
+        return true;
+    }
 
     const json::Value& def = e["default"];
     if (p.type == CU_SETTING_BOOL) {
@@ -431,6 +399,24 @@ int declaredSettingCount(const std::string& id)
     return (int)c.list.size();
 }
 
+// Every setting mod `id` declares, in declaration order (cached like declaredSetting). False when the mod has no manifest.
+bool declaredAll(const std::string& id, std::vector<ParsedSetting>& out)
+{
+    std::wstring manifest;
+    if (!modManifest(id, manifest)) return false;
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(manifest.c_str(), GetFileExInfoStandard, &a)) return false;
+    std::lock_guard<LoaderMutex> lock(g_declaredMx);
+    DeclCache& c = g_declared[id];
+    if (c.manifest != manifest || CompareFileTime(&c.stamp, &a.ftLastWriteTime) != 0) {
+        c.list = parseModSettings(id, manifest);
+        c.manifest = manifest;
+        c.stamp = a.ftLastWriteTime;
+    }
+    out = c.list;
+    return true;
+}
+
 // Integer / on-off text as the mods read it: surrounding blanks are ignored.
 bool parseIntText(const std::string& s, int32_t& out)
 {
@@ -535,6 +521,46 @@ bool commitSetting(const std::string& id, const std::string& key, const std::str
     return true;
 }
 
+// Settings > Mods > Restore defaults: every setting the mod declares (mod.json "settings") is taken out of its settings file, so it
+// reads as its declared default again and follows a later change of the default. Keys the mod keeps on its own (window sizes,
+// dividers, last choices) are not declared and stay, and so do its key commands and project data (other places). The mod's
+// subscribers (settingSubscribe) hear of each setting whose value changed, as for a change on the page, and an open page is brought
+// up to date. 1 = restored, 0 = none of them was stored, -1 = the file cannot be read or written (left as it was), -2 = no such mod.
+int restoreModSettings(const std::string& id)
+{
+    std::vector<ParsedSetting> decl;
+    if (!declaredAll(id, decl)) return -2;
+    std::set<std::string> keys;
+    std::erase_if(decl, [](const ParsedSetting& d) { return d.type == CU_SETTING_BUTTON || d.type == CU_SETTING_LIST; });   // no defaults
+    for (const auto& d : decl) keys.insert(d.key);
+    std::vector<std::string> changed;
+    settingsfile::Restore r;
+    {
+        std::lock_guard<LoaderMutex> lock(g_settingsMx);
+        g_settingsCache.erase(id);
+        std::map<std::string, std::string> stored;
+        if (!readSettings(id, stored)) return -1;
+        for (const auto& d : decl) {                       // what the mod reads now, against what it reads once the key is gone
+            auto it = stored.find(d.key);
+            if (it == stored.end()) continue;
+            bool same = d.type == CU_SETTING_TEXT ? effectiveText(id, d, &it->second) == effectiveText(id, d, nullptr)
+                                                  : normalizedText(d, it->second) == normalizedText(d, d.def);
+            if (!same) changed.push_back(d.key);
+        }
+        r = settingsfile::removeKeys(settingsPath(id), keys);
+    }
+    if (r == settingsfile::Restore::Unreadable || r == settingsfile::Restore::WriteFailed) {
+        CU_LOGW("settings: %s could not be restored to its defaults (%s)", id.c_str(),
+                r == settingsfile::Restore::Unreadable ? "the file cannot be read" : "the file could not be written");
+        return -1;
+    }
+    if (r == settingsfile::Restore::Nothing) return 0;
+    CU_LOGI("settings: %s restored to its defaults (%zu changed)", id.c_str(), changed.size());
+    for (const std::string& k : changed) modsettings::notify(id, k);
+    postToUi([] { settings::syncPage(); });
+    return 1;
+}
+
 int apiSettingGet(const CuHost* self, const char* key, char* buf, int cap)
 {
     return settingGetEffective(idOf(self), key, buf, cap);
@@ -593,6 +619,7 @@ int apiSettingSubscribe(const CuHost* self, CuSettingChangedFn fn, void* user)
     Table* t = liveTableOf(self);
     HMODULE m = t ? t->module.load() : nullptr;
     if (!t || !m || !fn) return 0;
+    hooks::enableStartHooks(t->id);
     return modsettings::subscribe(t->id, m, fn, user);
 }
 
@@ -750,6 +777,7 @@ int apiCommandSetHandler(const CuHost* self, const char* commandId, CuCommandFn 
     Table* t = tableOf(self);
     HMODULE m = t ? t->module.load() : nullptr;
     if (!t || !m) return 0;                // unknown caller or a retired build
+    hooks::enableStartHooks(t->id);
     return keycmd::setHandler(t->id, m, commandId, fn, user);
 }
 CuEmbed apiEmbedOpen(const CuHost* self, CuCanvas c, CuInsert i, const CuEmbedDesc* d, CuEmbedInfo* out)
@@ -936,6 +964,13 @@ int uiModSettingCount(const char* modId)
     dst = m ? parseModSettings(id, m->dir + L"\\mod.json") : std::vector<ParsedSetting>();
     for (auto& p : dst) {
         p.opts.clear();
+        if (p.type == CU_SETTING_LIST) {
+            for (const auto& live : modsettings::options(id, p.key)) {
+                p.optValue.push_back(live.value);
+                p.optEn.push_back(live.label);
+                p.optZh.emplace_back();
+            }
+        }
         for (size_t i = 0; i < p.optValue.size(); ++i)
             p.opts.push_back({ p.optValue[i].c_str(), p.optEn[i].c_str(), p.optZh[i].c_str() });
     }
@@ -972,6 +1007,18 @@ int uiModSettingGet(const char* modId, const char* key, char* buf, int cap)
 void uiModSettingSet(const char* modId, const char* key, const char* value)
 {
     if (modId && key && userMod(modId)) commitSetting(modId, key, value ? value : "", true);
+}
+
+int uiPressModSetting(const char* modId, const char* key)
+{
+    ParsedSetting d;
+    if (!modId || !key || !userMod(modId) || !declaredSetting(modId, key, d) || d.type != CU_SETTING_BUTTON) return 0;
+    return modsettings::press(modId, key) ? 1 : 0;
+}
+
+int uiRestoreModSettings(const char* modId)
+{
+    return modId && userMod(modId) ? restoreModSettings(modId) : -2;
 }
 
 int uiRestartPending(const char* modId)
@@ -1083,9 +1130,9 @@ void runUninstall(const std::string& id, int flags)
             clearResult = projectdata::clear(id, true, "");
             return clearResult >= 0;
         };
-    Uninstall r = uninstallMod(id, (flags & CU_UNINSTALL_DELETE_SETTINGS) != 0, before);
-    CU_LOGI("uninstall %s: result %d (data %s, settings %s)", id.c_str(), (int)r, (flags & CU_UNINSTALL_CLEAR_DATA) ? "deleted" : "kept",
-            (flags & CU_UNINSTALL_DELETE_SETTINGS) ? "deleted" : "kept");
+    Uninstall r = uninstallMod(id, (flags & CU_UNINSTALL_DELETE_SETTINGS) != 0, (flags & CU_UNINSTALL_DELETE_KEYS) != 0, before);
+    CU_LOGI("uninstall %s: result %d (data %s, settings %s, key commands %s)", id.c_str(), (int)r, (flags & CU_UNINSTALL_CLEAR_DATA) ? "deleted" : "kept",
+            (flags & CU_UNINSTALL_DELETE_SETTINGS) ? "deleted" : "kept", (flags & CU_UNINSTALL_DELETE_KEYS) ? "deleted" : "kept");
     switch (r) {
     case Uninstall::InUse:
         say("\"" + name + (zh ? "\"没能完全删除：有文件正在使用。它现在已关闭，文件夹会在下次启动时删除。"
@@ -1099,8 +1146,8 @@ void runUninstall(const std::string& id, int flags)
         const char* why = clearResult == projectdata::kBusy
             ? (zh ? "Cubase 正在保存项目，没有清除任何数据。请等保存完成后再试。"
                   : "Cubase is saving the project, so nothing was cleared. Try again when the save is done.")
-            : (zh ? "有些数据没能删除（文件被占用或只读）。详情见 Cubays 日志。"
-                  : "Some of the data could not be deleted (a file is in use or read-only). The Cubays log has the details.");
+            : (zh ? "有些数据没能删除（文件被占用或只读）。"
+                  : "Some of the data could not be deleted (a file is in use or read-only).");
         say("\"" + name + (zh ? "\"的数据：" : "\" data: ") + why + (zh ? "没有卸载这个 Mod。" : " The mod was not uninstalled."));
         break;
     }
@@ -1120,7 +1167,11 @@ int uiModUninstallPending(const char* modId)
     ModInfo* m = modId ? userMod(modId) : nullptr;
     return m && m->uninstallPending ? 1 : 0;
 }
-int uiModSettingsStored(const char* modId) { return modId && userMod(modId) && settingsFileExists(modId) ? 1 : 0; }
+int uiModSettingsStored(const char* modId)
+{
+    if (!modId || !userMod(modId)) return 0;
+    return (settingsFileExists(modId) ? 1 : 0) | (keycmd::hasKept(modId) ? 2 : 0);
+}
 
 // ---- update check and changelog viewer (1.0.0)
 int uiUpdateStatus(CuUpdateStatus* o)
@@ -1280,6 +1331,24 @@ void uiSetModAutoUpdate(const char* modId, int on)
     });
 }
 
+// ---- Restore defaults of Cubays' own section (1.2.0)
+// 1 = restored, 0 = nothing was stored, -1 = cubays.json cannot be read or written (unchanged). The Mods tab goes back where the default
+// puts it, queued like its own choice (the tab may be the very page whose button asked).
+int uiRestoreCubaysSettings()
+{
+    switch (coreprefs::restoreDefaults()) {
+    case coreprefs::Reset::Failed: return -1;
+    case coreprefs::Reset::Nothing: return 0;
+    default: break;
+    }
+    postToUi([] {
+        manager::applyModsTabZone();
+        manager::refresh();
+    });
+    return 1;
+}
+int uiCubaysSettingsAtDefault() { return coreprefs::atDefaults() ? 1 : 0; }
+
 // ---- a mod's introduction page (1.0.0)
 // Whether `docs\index.html` is in the mod's folder and inside it (manager_zip.h modIntroPage): the page offers Introduction for it.
 int uiModIntro(const char* modId)
@@ -1342,6 +1411,8 @@ const CuUiApi g_uiApi = {
     uiModAutoUpdate, uiSetModAutoUpdate,
     uiValueAddScroll, uiFlushViewUpdates,
     uiModIntro, uiOpenModIntro,
+    uiRestoreModSettings, uiRestoreCubaysSettings, uiCubaysSettingsAtDefault,
+    uiPressModSetting,
 };
 
 const void* apiLoaderApi(const CuHost* self, uint32_t version)
@@ -1359,13 +1430,18 @@ void* apiFindPattern(const char* p)
 {
     if (!p) return nullptr;
     auto r = hooks::scan(p);
-    return r.size() == 1 ? (void*)r[0] : nullptr;
+    return r.count == 1 ? (void*)r.first : nullptr;
 }
 void markHooks(const std::string& id) { if (ModInfo* m = findMod(id)) m->usesHooks = true; }
 void markPatches(const std::string& id) { if (ModInfo* m = findMod(id)) m->usesPatches = true; }
 bool keepsHooksOnExit(const std::string& id) { ModInfo* m = findMod(id); return m && m->keepHooksOnExit; }
 
-int apiSubscribe(const CuHost* self, CuEventFn fn, void* user) { return model::subscribe(fn, user, idOf(self)); }
+int apiSubscribe(const CuHost* self, CuEventFn fn, void* user)
+{
+    std::string id = idOf(self);
+    hooks::enableStartHooks(id);
+    return model::subscribe(fn, user, id);
+}
 
 int apiHook(const CuHost* self, void* target, void* detour, void** orig)
 {
@@ -1438,6 +1514,11 @@ int apiRepatchCodeBatch(const CuHost* self, const CuRepatchItem* items, size_t c
 } // namespace
 
 int modsettings::declaredCount(const std::string& modId) { return declaredSettingCount(modId); }
+bool modsettings::takesOptions(const std::string& modId, const std::string& key)
+{
+    ParsedSetting d;
+    return declaredSetting(modId, key, d) && d.type == CU_SETTING_LIST;
+}
 
 std::vector<modsettings::Field> modsettings::readFields(const std::string& id)
 {
@@ -1749,6 +1830,7 @@ static_assert(CU_HOST_COMMON_SIZE_GEN(3) == 1520 && CU_HOST_COMMON_SIZE_GEN(4) =
 // build's), -1 not a CuHost table of the loader's.
 int hostTableOwner(const CuHost* self, std::string* id, HMODULE* module)
 {
+    kept::end();            // as in liveHostId
     Table* t = tableOf(self);
     if (!t) return -1;
     HMODULE m = t->module.load();
@@ -1769,6 +1851,7 @@ void retireHostTable(const std::string& id)
 
 bool liveHostId(const CuHost* self, std::string& idOut)
 {
+    kept::end();            // every service function that changes the project comes by here first
     Table* t = liveTableOf(self);
     if (!t) return false;
     idOut = t->id;

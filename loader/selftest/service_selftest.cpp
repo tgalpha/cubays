@@ -2,7 +2,8 @@
 // lifecycle order, a start that faults or unwinds), callCoreOnly's rule for nested guards (guard_logic.h), the service
 // header contract (CU_SVC_HAS_FN on a truncated table in C++ and C11, the CuInternalsApi / CuHost layout), the list of
 // built-in services against the SDK headers and docs/API-INDEX.md (service_list.h), and the symbol map's override
-// isolation (symbols_logic.cpp). No Cubase. Exit code 0 = all passed.
+// isolation (symbols_logic.cpp), and the "Cubays is inactive on this Cubase build" notice's text (inactive_logic.cpp). No Cubase.
+// Exit code 0 = all passed.
 #include <windows.h>      // RaiseException (WIN32_LEAN_AND_MEAN / NOMINMAX come from the build)
 #include <cstdio>
 #include <cstring>
@@ -14,7 +15,25 @@
 #include <vector>
 #include <cubays/cubays.h>
 #include <cubays/service_internals.h>
+#include <cubays/service_plugins.h>
+#include <cubays/service_mixer.h>
+#include <cubays/service_chain.h>
+#include <cubays/service_modulation.h>
+#include <cubays/service_quick_controls.h>
+#include <cubays/service_mixer_history.h>
+#include <cubays/service_arrange.h>
+#include <cubays/service_mixdown.h>
+#include <cubays/service_meters.h>
+#include <cubays/service_song.h>
+#include <cubays/service_history.h>
+#include <cubays/service_expression.h>
+#include <cubays/service_pattern.h>
+#include <cubays/service_automation.h>
+#include <cubays/service_audio.h>
+#include <cubays/service_global.h>
+#include <cubays/service_time.h>
 #include "guard_logic.h"
+#include "inactive_logic.h"
 #include "service_list.h"
 #include "service_logic.h"
 #include "symbols_logic.h"
@@ -28,6 +47,32 @@ static int g_fail = 0, g_run = 0;
 extern "C" size_t serviceHeaderCSize(void);       // service_header_c.c: the header compiled as C11
 extern "C" size_t serviceHeaderCHostOffset(void);
 extern "C" unsigned serviceHeaderCMacros(void);   // CU_SVC_HAS / CU_SVC_HAS_FN expanded as C11
+extern "C" size_t servicePluginsHeaderCSize(void);
+extern "C" size_t serviceMixerHistoryHeaderCSize(void);
+extern "C" size_t serviceArrangeHeaderCSize(void);
+extern "C" size_t serviceAutomationHeaderCSize(void);
+extern "C" size_t serviceAudioHeaderCSize(void);
+extern "C" size_t serviceGlobalHeaderCSize(void);
+extern "C" size_t serviceTimeHeaderCSize(void);
+extern "C" size_t serviceMixerHeaderCSize(void);
+extern "C" size_t serviceChainHeaderCSize(void);
+extern "C" size_t serviceModulationHeaderCSize(void);
+extern "C" size_t serviceQuickControlsHeaderCSize(void);
+extern "C" size_t serviceProjectHeaderCSize(void);
+extern "C" size_t serviceViewHeaderCSize(void);
+extern "C" size_t serviceSongHeaderCSize(void);
+extern "C" size_t serviceMixdownHeaderCSize(void);
+extern "C" size_t serviceHistoryHeaderCSize(void);
+extern "C" size_t serviceExpressionHeaderCSize(void);
+extern "C" size_t servicePatternHeaderCSize(void);
+// --- Step 2 colour, popup & skin C11 header sizes (custom-step2) ---
+extern "C" size_t serviceHeaderCColorSize(void);
+extern "C" size_t serviceHeaderCColorPopupSize(void);
+extern "C" size_t serviceHeaderCSkinSize(void);
+extern "C" size_t serviceHeaderCImageSize(void);
+extern "C" size_t serviceHeaderCBackdropSize(void);
+extern "C" size_t serviceHeaderCPopupSize(void);
+extern "C" size_t serviceHeaderCSettingsSize(void);
 
 // ------------------------------------------------------------------ fake core (Env)
 namespace {
@@ -120,8 +165,9 @@ const void* initUntrustedOk(std::string&) { return &kGoodV1; }
 void stopV1() { g_order.push_back("stop:good"); }
 void stopV2() { g_order.push_back("stop:v2"); }
 void discV1(const std::string& id, bool faulted) { g_order.push_back("disc:good:" + id + (faulted ? ":f" : "")); }
+void beginUnloadV1(const std::string& id) { g_order.push_back("begin-unload:good:" + id); }
 
-Desc dGoodV1 = { "test.good", 1, true, initGoodV1, discV1, stopV1, stopV1 };
+Desc dGoodV1 = { "test.good", 1, true, initGoodV1, discV1, stopV1, stopV1, beginUnloadV1 };
 Desc dGoodV2 = { "test.good", 2, true, initGoodV2, nullptr, stopV2, stopV2 };
 Desc dFails = { "test.fails", 1, true, initFails, nullptr, nullptr, nullptr };
 Desc dBadHeader = { "test.bad-header", 1, true, initBadHeader, nullptr, nullptr, nullptr };
@@ -367,9 +413,11 @@ static void testLifecycle()
     r.query(env, &g_modA, "test.good", 1);
     r.query(env, &g_modA, "test.fails", 1);     // Failed: never called back
     g_order.clear();
+    for (const Desc* d : r.readyInInitOrder()) if (d->onModBeginUnload) d->onModBeginUnload("mod-a");
     for (const Desc* d : r.readyInInitOrder()) if (d->onModDisconnect) d->onModDisconnect("mod-a", true);
     for (const Desc* d : r.readyInReverseOrder()) if (d->onBeforeStopMods) d->onBeforeStopMods();
-    CHECK(g_order.size() == 3 && g_order[0] == "disc:good:mod-a:f" && g_order[1] == "stop:good" && g_order[2] == "stop:v2");
+    CHECK(g_order.size() == 4 && g_order[0] == "begin-unload:good:mod-a" && g_order[1] == "disc:good:mod-a:f" &&
+          g_order[2] == "stop:good" && g_order[3] == "stop:v2");
 }
 
 // The service header contract: CU_SVC_HAS / CU_SVC_HAS_FN against a table from an older core (smaller structSize).
@@ -405,9 +453,39 @@ static void testHeaderMacros()
     // Layouts (also pinned at compile time in the headers).
     CHECK(offsetof(CuHost, service) == 1616 && offsetof(CuHost, canvasTextInput) == 1608 && sizeof(CuHost) == 1864);
     CHECK(CU_HOST_FIELD_GEN(service) == 4);
-    CHECK(sizeof(CuInternalsApi) == 64 && offsetof(CuInternalsApi, symbolsTrusted) == CU_SERVICE_HEADER_SIZE);
+    CHECK(sizeof(CuInternalsApi) == 72 && offsetof(CuInternalsApi, symbolsTrusted) == CU_SERVICE_HEADER_SIZE);
+    in.structSize = (uint32_t)offsetof(CuInternalsApi, enableHooks);              // the table of a core before 1.3.0
+    in.safeCopy = [](const void*, void*, size_t) { return 1; };
+    in.enableHooks = [](const CuHost*) { return 0; };
+    CHECK(CU_SVC_HAS_FN(CuInternalsApi, ip, safeCopy) && !CU_SVC_HAS_FN(CuInternalsApi, ip, enableHooks));
     CHECK(serviceHeaderCSize() == sizeof(CuInternalsApi) && serviceHeaderCHostOffset() == 1616);
     CHECK(serviceHeaderCMacros() == 0x11u);           // C11: present, NULL inside, past structSize, NULL table, CU_SVC_HAS
+    CHECK(sizeof(CuPluginsApi) == 264 && servicePluginsHeaderCSize() == sizeof(CuPluginsApi));
+    CHECK(sizeof(CuMixerHistoryApi) == 144 && serviceMixerHistoryHeaderCSize() == sizeof(CuMixerHistoryApi));
+    CHECK(sizeof(CuArrangeApi) == 440 && serviceArrangeHeaderCSize() == sizeof(CuArrangeApi));
+    CHECK(sizeof(CuAutomationApi) == 80 && serviceAutomationHeaderCSize() == sizeof(CuAutomationApi));
+    CHECK(sizeof(CuAudioApi) == 256 && serviceAudioHeaderCSize() == sizeof(CuAudioApi));
+    CHECK(sizeof(CuGlobalApi) == 208 && serviceGlobalHeaderCSize() == sizeof(CuGlobalApi));
+    CHECK(sizeof(CuTimeApi) == 40 && serviceTimeHeaderCSize() == sizeof(CuTimeApi));
+    CHECK(sizeof(CuMixerApi) == 128 && serviceMixerHeaderCSize() == sizeof(CuMixerApi));
+    CHECK(sizeof(CuChainApi) == 232 && serviceChainHeaderCSize() == sizeof(CuChainApi));
+    CHECK(sizeof(CuModulationApi) == 64 && serviceModulationHeaderCSize() == sizeof(CuModulationApi) + sizeof(CuModulation));
+    CHECK(sizeof(CuQuickControlsApi) == 56 && serviceQuickControlsHeaderCSize() == sizeof(CuQuickControlsApi) + sizeof(CuQuickControl));
+    CHECK(sizeof(CuProjectApi) == 64 && serviceProjectHeaderCSize() == sizeof(CuProjectApi));
+    CHECK(sizeof(CuViewApi) == 152 && serviceViewHeaderCSize() == sizeof(CuViewApi));
+    CHECK(sizeof(CuSongApi) == 112 && serviceSongHeaderCSize() == sizeof(CuSongApi));
+    CHECK(sizeof(CuMixdownApi) == 48 && serviceMixdownHeaderCSize() == sizeof(CuMixdownApi));
+    CHECK(sizeof(CuHistoryApi) == 56 && serviceHistoryHeaderCSize() == sizeof(CuHistoryApi));
+    CHECK(sizeof(CuExpressionApi) == 168 && serviceExpressionHeaderCSize() == sizeof(CuExpressionApi));
+    CHECK(sizeof(CuPatternApi) == 64 && servicePatternHeaderCSize() == sizeof(CuPatternApi));
+    // --- Step 2 colour, popup & skin C11 layout parity (custom-step2) ---
+    CHECK(serviceHeaderCColorSize() == sizeof(CuColorApi));
+    CHECK(serviceHeaderCColorPopupSize() == sizeof(CuColorPopupApi));
+    CHECK(serviceHeaderCSkinSize() == sizeof(CuSkinApi));
+    CHECK(serviceHeaderCImageSize() == sizeof(CuImageApi) + sizeof(CuImageInfo));
+    CHECK(serviceHeaderCBackdropSize() == sizeof(CuBackdropApi) + sizeof(CuBackdropDesc));
+    CHECK(serviceHeaderCPopupSize() == sizeof(CuPopupApi) + sizeof(CuPopupDesc));
+    CHECK(serviceHeaderCSettingsSize() == sizeof(CuSettingsApi) + sizeof(CuSettingOption));
 
     // cuGetInternalsApi on a core without the slot (before 1.0.0: reserved4 zeroed) and with a short CuHost table.
     CuHost h;
@@ -415,6 +493,7 @@ static void testHeaderMacros()
     h.apiVersion = CUBAYS_API_VERSION;
     h.structSize = (uint32_t)sizeof(CuHost);
     CHECK(cuGetInternalsApi(&h) == nullptr);
+    CHECK(cuGetImageApi(&h) == nullptr);              // a mod built for it on an older core
     h.service = [](const CuHost*, const char* name, uint32_t v) -> const void* {
         static CuInternalsApi tbl = { CU_INTERNALS_API_VERSION, (uint32_t)sizeof(CuInternalsApi), 0, 0 };
         return (!strcmp(name, CU_SVC_INTERNALS_NAME) && v == CU_INTERNALS_API_VERSION) ? &tbl : nullptr;
@@ -515,6 +594,32 @@ static void testMapIsolation()
     }
 }
 
+// The "Cubays is inactive on this Cubase build" notice: when it applies and what it says (inactive_logic.cpp).
+static void testInactiveNotice()
+{
+    using namespace cucu::inactive;
+    // Applies on any build but the supported one (whole version or one build, as the symbol map's exact check reads it).
+    CHECK(applies("16.0.10.208", "16.0.5"));                    // 16.0.10 running, a core made for 16.0.5
+    CHECK(applies("16.0.5.174", "16.0.10.208"));                // the other way round (core 1.2.0 on 16.0.5)
+    CHECK(applies("16.0.10.150", "16.0.10.208"));               // another build of the supported version
+    CHECK(applies("17.0.0.10", "16.0.10.208"));                 // a newer Cubase
+    CHECK(!applies("16.0.10.208", "16.0.10.208"));              // the supported build
+    CHECK(!applies("16.0.5.174", "16.0.5"));                    // a whole-version map matches every build of it
+    CHECK(!applies("", "16.0.5") && !applies("16.0.5.174", "") && !applies("", ""));   // nothing known: nothing to say
+    Text en = text(false, "16.0.10.208", "16.0.5");
+    CHECK(en.title == "Cubays is inactive");
+    CHECK(en.lines.size() == 4);
+    CHECK(en.lines[1].find("16.0.5") != std::string::npos && en.lines[1].find("16.0.10.208") != std::string::npos);
+    CHECK(en.lines[0].find("no mods run") != std::string::npos);
+    CHECK(en.lines[1].find("supports") < en.lines[1].find("you have"));   // supported build first, the running one second
+    Text zh = text(true, "16.0.10.208", "16.0.5");
+    CHECK(zh.title == "Cubays 未启用");
+    CHECK(zh.lines.size() == 4);
+    CHECK(zh.lines[1].find("16.0.5") != std::string::npos && zh.lines[1].find("16.0.10.208") != std::string::npos);
+    CHECK(zh.lines[1].find("支持") < zh.lines[1].find("正在使用"));
+    for (const Text* t : { &en, &zh }) for (const std::string& l : t->lines) CHECK(!l.empty() && l.size() < 120);
+}
+
 // Every built-in service (service_list.h) has its SDK header (naming the service) and an API-INDEX.md table row naming
 // it; every service_*.h in the SDK is a listed service.
 static std::string readFile(const std::filesystem::path& p)
@@ -536,7 +641,7 @@ static void checkService(const std::filesystem::path& src, const std::string& in
     for (std::string l; std::getline(lines, l);)
         row = row || (l.rfind("|", 0) == 0 && l.find(std::string("`") + name + "`") != std::string::npos);
     if (!row) std::printf("service %s: no table row in docs/API-INDEX.md\n", name);
-    CHECK(named && row && version >= 1);
+    CHECK(named && row && version >= 1 && cucu::service::validName(name));
 }
 
 static void testServiceList()
@@ -568,6 +673,7 @@ int main()
     testLifecycle();
     testHeaderMacros();
     testMapIsolation();
+    testInactiveNotice();
     testServiceList();
     std::printf("service selftest: %d checks, %d failed\n", g_run, g_fail);
     return g_fail ? 1 : 0;

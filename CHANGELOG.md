@@ -1,6 +1,96 @@
-English | [简体中文](CHANGELOG.zh-CN.md)
+English | [简体中文](CHANGELOG.zh-CN.md) | [繁體中文](CHANGELOG.zh-TW.md) | [日本語](CHANGELOG.ja.md)
 
 # Changelog
+
+## 1.3.0 - 2026-12-31
+
+### Changed
+- Enable compiler optimization for RelWithDebInfo builds with both Ninja and NMake
+- Start Cubase about ten seconds faster with Cubays installed, with or without mods
+- Start Cubase several seconds faster with Cuantify and Currentern on, and switch them on in a running Cubase without a freeze of several seconds
+- Show names, states and errors on Cubays' pages, notices, dialogs and tooltips, without sentences that explain how things work
+
+### Added
+- Mods can show a status light next to their name in the Cubays tab strip.
+- Extend the experimental core service `cubays.exp.plugins` for mod authors: a mod can find the instrument of a track, read the name and the parameters of an instrument or insert (value, text, modulated or not, automation Read and Write), and change the parameters of an instrument; `statePrint` gives one number for a plug-in's whole state, and the name of its preset (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.arrange` for mod authors: a mod can convert between bars, beats and seconds, read MIDI parts and notes, and create or edit tracks, MIDI parts and notes as one row of Cubase's Edit History; it can also read, write and delete the controllers of a MIDI part (CC, pitch bend, aftertouch, program change), with ramps and curves, copy, move, rename and mute parts, reorder and colour tracks, handle Track Versions, list every track with its folder and the number Cubase shows, hidden ones and those in closed folders too, create folders and every other kind of track and move tracks into them, and list the rows of the Edit History and go back to before a row of its own in one go, as long as every newer row is its own too; `partContent` and `trackContent` tell whether a part, or a track it created, holds more than the other reads show and how many places share a part, and `trackDelete` and `rowUndo` answer BUSY while a text field of Cubase is open (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.mixer` for mod authors: a mod can read and set volume, pan, mute and solo of a mixer channel, and see beforehand whether automation or a solo would take the value back and which linked channels move along; `CuMixChannelInfo.leadsValues` names the values of a channel that take other channels along even when only this one is to change (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.image` (`cubays/service_image.h`) for mod authors: a mod can load a picture file (PNG, animated PNG, GIF, WebP, JPEG) and draw it into its canvas, still or as a loop, with soft transparency and at any size (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.chain` for mod authors: a mod can find installed plug-ins, load, replace and remove inserts and instruments, put a plug-in back with its state, read and set the sends and the output of a mixer channel, move inserts to another slot, and read and set the MIDI output and channel of a track (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.modulation` (`cubays/service_modulation.h`) for mod authors: a mod can connect a modulator to a plug-in parameter, the volume, the pan or a send, with depth and polarity; `cubays.exp.chain` adds, removes and bypasses the modulators, and `cubays.exp.plugins` changes their values (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.quick_controls` (`cubays/service_quick_controls.h`) for mod authors: a mod can read what the Quick Controls of any track and plug-in point to, point them elsewhere, and hear which control the user moves in a plug-in's window (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.automation` (`cubays/service_automation.h`) for mod authors: a mod can read and write the automation curves of volume, pan, mute, sends and of insert and instrument parameters, and switch Read and Write; curves are written in an edit of `cubays.exp.arrange`, so a curve, its track and its notes can be one row of Cubase's Edit History (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.song` (`cubays/service_song.h`) for mod authors: a mod can play, stop and locate, set the locators and Cycle, set the tempo and the time signature at the start of the song, put a WAV or AIFF file onto a new audio track, and render a range of the mix or of chosen tracks to a WAV file (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.audio` (`cubays/service_audio.h`) for mod authors: a mod can read the audio events of the project, and cut, move, copy, trim, delete, bring back, fade, crossfade, transpose, stretch, mute and name them, in one row of Cubase's Edit History with tracks, notes and automation (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.global` (`cubays/service_global.h`) for mod authors: a mod can read and write tempo changes, ramps and time signatures anywhere in the song, the chords of the Chord track and the sections of the Arranger track, and add, change and delete markers (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.time` (`cubays/service_time.h`) for mod authors: a mod can put empty bars into the song, take bars out and copy bars to another place, over all tracks or some, with automation, tempo, time signatures, markers, chords and sections; `cubays.exp.arrange` and `cubays.exp.audio` cut, glue and repeat MIDI parts and audio events (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.expression` (`cubays/service_expression.h`) for mod authors: a mod can read and write Note Expression, expression maps and articulations of the notes and parts of the song (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.pattern` (`cubays/service_pattern.h`) for mod authors: a mod can see the pattern events of a track and read the patterns they play, with their lanes and steps (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.modifiers` (`cubays/service_modifiers.h`) for mod authors: a mod can read and set the MIDI Modifiers of a track and of the layers of an instrument stack, and `partCopyShared` of `cubays.exp.arrange` puts a shared copy of a MIDI part onto another track (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.view` (`cubays/service_view.h`) for mod authors: a mod can see what is selected, select tracks, MIDI parts and notes for the user and put the selection back, and show a track, a stretch of time or a part in its editor (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.history` (`cubays/service_history.h`) for mod authors: a mod can read what changed in the MixConsole History and the Edit History, and `keepApart` of `cubays.exp.mixer_history` keeps a mod's change and the user's next move on the same value in two rows (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.project` (`cubays/service_project.h`) for mod authors: a mod can ask which project file is active and check before an edit that a preview still belongs to it; `key` is a number for every open project, also one that was never saved, which stays the same until the project is closed and is never given to another one while Cubase runs, and `name` is the project's name as its window title shows it, for display (thanks to CartersofBarbel) (internal change, nothing changes for users)
+- Add `enableHooks` to core service `cubays.internals` for mod authors: the hooks a mod installs while it starts now become active together, and this makes them active at once (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.backdrop` (`cubays/service_backdrop.h`) for mod authors: a mod can stand a picture behind the events of the Project window and the notes of the Key Editor, where it stays while the content scrolls, zooms or plays (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.marks` (`cubays/service_marks.h`) for mod authors: a mod can put a thin frame around events and around tracks in the Project window without changing their colours (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.meters` (`cubays/service_meters.h`) for mod authors: a mod can read the level meters of the mixer channels, and learn where in the song channels went over 0 dB, how far and how often (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.popup` (`cubays/service_popup.h`) for mod authors: a mod can open small controls over one of Cubase's views that never take the keyboard, and name the few keys they take while they are open (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.commands` (`cubays/service_commands.h`) for mod authors: a mod can list Cubase's own commands and the user's macros with their keys, ask whether Cubase would take one now and which window it goes to, and run one as its key does (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.sampler` (`cubays/service_sampler.h`) for mod authors: a mod can make a Sampler Track, load a sound into it, and read and set its controls (internal change, nothing changes for users)
+- Extend the experimental core service `cubays.exp.arrange` for mod authors: a mod can rename a Track Version, make Sampler Tracks with `trackCreate`, and undo Cubase's Edit History down to a row of its own, also through rows of others (internal change, nothing changes for users)
+- Extend the experimental core service `cubays.exp.audio` for mod authors: a mod can change the clip of an event as Sample Editor > Definition does (Follow Tempo, tempo, time signature, length in bars), read and write the volume curve in an event and the shape of its fades, run Cubase's Direct Offline Processing on events, and move audio parts and clips that follow the tempo to places with another tempo (internal change, nothing changes for users)
+- Extend the experimental core service `cubays.exp.song` for mod authors: an import says whether the sound keeps its own length or follows the tempo, and a render has the project's sample rate and 24 bit (internal change, nothing changes for users)
+- Add the experimental core service `cubays.exp.mixdown` (`cubays/service_mixdown.h`) for mod authors: a mod can have Cubase export a range of several channels at once, one WAV file for each, with a tail and in each of the effects modes of Export Audio Mixdown (internal change, nothing changes for users)
+- Add buttons to a mod's settings for mod authors, and choices whose options the mod supplies while it runs (`button` and `liveOptions` in `mod.json`, experimental core service `cubays.exp.settings`) (internal change, nothing changes for users)
+- Show the full version of a pre-release of Cubays, such as 1.3.0-pre.1, in the log and on Settings > Mods
+- Add `CU_FLOATWIN_TASKBAR` for mod authors: a mod's window can have its own button in the taskbar, and stays open when projects are opened, closed or switched
+
+### Fixed
+- Stop the data a mod keeps for a project (such as Terminal's history) getting lost or ending up with another project after Back up Project, Save As, Save New Version, with two projects open, or when a new project is saved beside a deleted one
+- Fix Cubase taking up to minutes longer to start or to close with Cubays while other programs keep the processor busy
+- Try again when a setting, key command or project data cannot be saved because its file is in use for a moment, instead of losing the change
+- Stop a mod's window coming back at the place before the last one until Cubase is restarted
+- Stop a mod's window staying open while Cubase switches to another project
+- Stop mods taking an open automation lane or take lane for a track of its own: the track list (SDK `trackList`) no longer holds lanes, and with a lane selected the active track is the track it lies under
+- Stop Cubays missing the crash or hang of a Cubase that was started while an older one, hung while closing, was still there
+- Fix a parameter that a mod changes while Cubase is stopped falling back to its old value in HALion 7, HALion Sonic and Groove Agent SE
+- Stop Cubase standing still for some seconds the first time a mod uses a part of Cubays, such as reading tracks, parts or audio events
+- Stop the MixConsole History from no longer recording after a fader is moved and its track is removed right after
+- Stop a possible crash of Cubase when a mod such as Cunductor had used a part or an audio event and Cubase then dropped it from its history
+- Stop a possible crash of Cubase when a mod such as Cunductor removes a track right after its channel strip, inserts or instrument were changed, for example when a round is taken back
+- Give the group and FX tracks that a mod such as Cunductor makes their audio channels: a send into such an FX track was silent, and a track routed into such a group made Export Audio Mixdown freeze Cubase
+- Stop a fader going back to an older setting when a mod such as Cunductor adds a modulator to it that had one before
+- Keep the level a mod such as Cunductor sets on a send that a modulator moves
+- Stop a fader or another value that a modulator moves jumping, on its own, to the setting of another modulated one, for example a bass at -3 dB to the +1 dB of a group: a fault of Cubase itself with two or more modulated values
+- Keep a value at its setting outside the bars where a mod such as Cunductor writes a curve on it while a modulator moves it, not at where the modulator had it just then
+- Stop the notes of a MIDI part ending up far away from each other, once the project was saved and opened again, after a mod such as Cunductor had copied the part between a track in bars and one in seconds (linear time base): such a copy is refused now
+
+## 1.2.1 - 2026-12-20
+
+### Changed
+- Move the getting-started guide for mod authors into the mod template, and reorganise the mod author guide (MODS.md)
+- Update the roadmap: Cunductor (AI assistants working with Cubase through MCP) is now in progress for 1.3.0, and Cunity, or another idea, moves to 1.4.0
+
+### Added
+- Add `cubays-preview`, a tool for mod authors that draws a mod's canvas without Cubase, as a picture or in a live window that follows the mod while you build it; it is built from the public repository (`tools/preview`)
+
+## 1.2.0 - 2026-12-19
+
+### Changed
+- **Breaking:** Drop support for Cubase 16.0.5: update Cubase to 16.0.10, or keep Cubays 1.0 while you stay on Cubase 16.0.5
+- A mod that is switched off, not made for the running Cubase build or uninstalled no longer lists its key commands in Cubase's Key Commands page from the next start; its key bindings are kept and come back when the mod is on again (also after a mod you switched off while Cubase ran and several restarts later), and a notice tells you when a key was given to another command meanwhile and so could not be put back
+- Uninstalling a mod that has kept key bindings asks, like for its settings, whether to delete them too (kept by default; they go only once the mod's files really go)
+- Show the Notify only update notice for 30 seconds (was 5)
+
+### Added
+- Support Cubase 16.0.10 (16.0.10.208), the one Cubase build this version runs on; on any other build Cubays stays inactive
+- Show a small notice at the lower right once per Cubase start when Cubays is inactive because Cubase is another build: it names the supported build and the running one, and stays until you close it with its cross
+- Add Restore Defaults to every mod that shows settings on Settings > Mods and the Mods tab, and to the Cubays section: after a question (Cancel is the default) it puts the settings shown there back to their defaults, a running mod follows at once, and a setting at its default follows a later change of the default; what a mod remembers on its own (window sizes, dividers), its key commands and its project data stay, and the button gives way to a line saying so while everything is at its default
+- Add experimental core services `cubays.exp.plugins` (`cubays/service_plugins.h`) and `cubays.exp.mixer_history` (`cubays/service_mixer_history.h`): a mod can list plug-ins, read and restore their VST3 state and take part in MixConsole History without touching Cubase internals; they are offered only on a Cubase build whose symbol map is verified
+- Add experimental core services `cubays.exp.color`, `cubays.exp.color_popup` and `cubays.exp.skin` (`cubays/service_color.h`, `cubays/service_color_popup.h`, `cubays/service_skin.h`) for mods: the project colour set, track colours, Cubase's colour popups with live preview, the native colour picker and skin value / window helpers, so a mod no longer has to touch Cubase internals for them (internal change, nothing changes for users)
+
+### Fixed
+- Stop installing, updating or uninstalling a mod failing now and then when anti-virus or the search indexer briefly opens the mod's new files
 
 ## 1.0.0 - 2026-12-18
 

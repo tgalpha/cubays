@@ -192,7 +192,7 @@ void onChecked(const update::Outcome& o, bool automatic)
     // downloaded first and the notice says what was staged (startAutoInstall).
     if (automatic && !(coreprefs::updateMode() == update::Mode::Install && startAutoInstall(o))) {
         update::NoticeText n = update::checkNotice(s, zh());
-        notice::flash(n.title, n.lines, n.failure);
+        notice::flash(n.title, n.lines, n.failure, update::checkNoticeMs(coreprefs::updateMode()));
     }
     refreshPage();
 }
@@ -768,8 +768,8 @@ void installVersion(const std::string& modId, const std::string& version)
                 a == 2 ? "confirmed" : a == 1 ? "cancelled (Cancel)" : a == 0 ? "cancelled (box closed)" : "no question box on this build, nothing done");
         if (a == -1)
             notice::flash(T("Cubays updates", "Cubays 更新"),
-                          { T("An older version needs your confirmation, and Cubase's question box is not available here. Nothing was installed.",
-                              "安装旧版本需要你确认，而这里无法显示 Cubase 的询问框，所以没有安装。") }, true);
+                          { T("Nothing was installed: Cubase's question box is not available.",
+                              "没有安装：无法显示 Cubase 的询问框。") }, true);
         if (a != 2) return;
         if (busyNow()) { tryAgain(); return; }          // the box is modal: a check may have started meanwhile
     }

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "miniz.h"
@@ -103,11 +104,47 @@ bool createJunction(const std::wstring& linkDir, const std::wstring& targetDir)
            (attr & FILE_ATTRIBUTE_DIRECTORY) && (attr & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
+// A program of a mod that is running (an MCP server, say): a copy of this self-test started with --hold.
+struct Program {
+    PROCESS_INFORMATION pi{};
+    Program(const std::wstring& exe, const std::wstring& workDir)
+    {
+        std::wstring cmd = L"\"" + exe + L"\" --hold";
+        STARTUPINFOW si{ sizeof si };
+        if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, workDir.c_str(), &si, &pi))
+            pi = {};
+    }
+    bool running() const { return pi.hProcess && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT; }
+    void stop()
+    {
+        if (!pi.hProcess) return;
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        pi = {};
+    }
+    ~Program() { stop(); }
+};
+
+// The folders in <mods>\.trash whose name starts with `prefix`.
+std::vector<std::wstring> parked(const std::wstring& mods, const std::wstring& prefix)
+{
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((mods + L"\\.trash\\" + prefix + L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do out.push_back(mods + L"\\.trash\\" + fd.cFileName); while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     using namespace cucu::manager;
+    if (argc > 1 && !strcmp(argv[1], "--hold")) { Sleep(120000); return 0; }
 
     // 1. Mod id and path segment validators.
     CHECK(reservedModId("cubays"));
@@ -596,7 +633,7 @@ int main()
                                    [&](const std::wstring& a, const std::wstring& b) {
                                        ++step;
                                        if (step == 2) return false;
-                                       return MoveFileExW(a.c_str(), b.c_str(), 0) != 0;
+                                       return moveDirRetrying(a, b);
                                    });
         CHECK(!ok);
         CHECK(!rbFailed);
@@ -613,7 +650,7 @@ int main()
                                   ++step;
                                   if (step == 1) {
                                       trashedPath = b;
-                                      return MoveFileExW(a.c_str(), b.c_str(), 0) != 0;
+                                      return moveDirRetrying(a, b);
                                   }
                                   return false;   // both staged->live and rollback old->live fail
                               });
@@ -622,6 +659,59 @@ int main()
         CHECK(err.find("rollback failed") != std::string::npos);
         CHECK(err.find(".trash\\rb-mod-") != std::string::npos);
         CHECK(!trashedPath.empty() && readFile(trashedPath + L"\\orig.txt") == "orig");
+    }
+
+    // 6e. A file held open for a moment (a scanner such as anti-virus or the search indexer opening what was just written; the
+    //     folder rename is refused with access denied meanwhile): moves and deletes try again for a short while and go through.
+    //     A file that stays open still fails, as the locked-folder checks above show.
+    {
+        // Opens `file` without delete sharing (the way a scanner blocks a folder rename) and closes it after `ms`.
+        auto holdFor = [](const std::wstring& file, DWORD ms) {
+            HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            return std::make_pair(h != INVALID_HANDLE_VALUE, std::thread([h, ms] { Sleep(ms); CloseHandle(h); }));
+        };
+        auto mkMod = [&](const std::string& id, const char* text) {
+            std::wstring d = modsRoot + L"\\" + std::wstring(id.begin(), id.end());
+            CreateDirectoryW(d.c_str(), nullptr);
+            std::ofstream(d + L"\\mod.json", std::ios::binary) << "{\"id\":\"" << id << "\",\"version\":\"1.0.0\"}";
+            std::ofstream(d + L"\\data.txt", std::ios::binary) << text;
+            return d;
+        };
+
+        std::wstring a = mkMod("blink-move", "a");
+        {
+            auto [held, t] = holdFor(a + L"\\data.txt", 100);
+            CHECK(held);
+            CHECK(moveDirRetrying(a, a + L"-moved"));
+            t.join();
+        }
+        CHECK(!pathExists(a) && readFile(a + L"-moved\\data.txt") == "a");
+        cleanDir(a + L"-moved");
+
+        // the install over a mod that is not loaded replaces it instead of failing with "could not replace"
+        std::wstring b = mkMod("blink-mod", "v1");
+        std::wstring z = root + L"\\blink-mod.zip";
+        CHECK(writeZip(z, { { "blink-mod/mod.json", "{\"id\":\"blink-mod\",\"version\":\"2.0.0\"}" }, { "blink-mod/data.txt", "v2" } }));
+        {
+            auto [held, t] = holdFor(b + L"\\data.txt", 100);
+            CHECK(held);
+            InstallZipOptions opts;
+            opts.isModLoaded = [](const std::string&) { return false; };
+            InstallZipResult r = installZipTo(z, modsRoot, opts);
+            t.join();
+            CHECK(r.error.empty() && r.replaced && !r.staged);
+        }
+        CHECK(readFile(b + L"\\data.txt") == "v2" && !pathExists(modsRoot + L"\\.staging\\.blink-mod.tmp"));
+
+        // the uninstall moves it to .trash and deletes it there
+        {
+            auto [held, t] = holdFor(b + L"\\data.txt", 100);
+            CHECK(held);
+            RemoveOutcome r = removeModFolder(modsRoot, "blink-mod");
+            t.join();
+            CHECK(r.result == RemoveResult::Removed && !r.leftover && r.error.empty());
+        }
+        CHECK(!pathExists(b));
     }
 
     // 7. Install feedback formatting (#20, #37, #66) in English and Chinese.
@@ -1335,6 +1425,143 @@ int main()
         // the file goes: the answer follows at once (the core looks again when Introduction is pressed)
         DeleteFileW((good + L"\\docs\\index.html").c_str());
         CHECK(modIntroPage(good, &why).empty() && why.find("not there") != std::string::npos);
+    }
+
+    // A program of the mod keeps running through installs and the uninstall: Windows refuses to overwrite or delete its file
+    // but lets it be moved. The new files are all there or the old ones are all there.
+    {
+        std::wstring base = root + L"\\running";
+        CreateDirectoryW(base.c_str(), nullptr);
+        std::wstring mods = base + L"\\mods";
+        CreateDirectoryW(mods.c_str(), nullptr);
+        std::wstring live = mods + L"\\run-mod", exe = live + L"\\helper.exe";
+        wchar_t self[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const std::string program = readFile(self);
+        auto zipOf = [&](const char* v) {
+            std::wstring z = base + L"\\run-" + std::wstring(v, v + strlen(v)) + L".zip";
+            CHECK(writeZip(z, {
+                { "run-mod/mod.json", std::string("{\"id\":\"run-mod\",\"version\":\"") + v + "\"}" },
+                { "run-mod/helper.exe", program + "build-" + v },
+                { "run-mod/sub/data.txt", v },
+                { std::string("run-mod/only-") + v + ".txt", v },
+            }));
+            return z;
+        };
+        const std::wstring z1 = zipOf("1"), z2 = zipOf("2");
+        auto allOf = [&](const std::string& v, const std::string& other) {
+            return readFile(live + L"\\mod.json").find("\"version\":\"" + v + "\"") != std::string::npos &&
+                   readFile(exe) == program + "build-" + v && readFile(live + L"\\sub\\data.txt") == v &&
+                   pathExists(live + L"\\only-" + std::wstring(v.begin(), v.end()) + L".txt") &&
+                   !pathExists(live + L"\\only-" + std::wstring(other.begin(), other.end()) + L".txt");
+        };
+        CHECK(installZipTo(z1, mods).error.empty() && allOf("1", "2"));
+
+        // the program's working directory outside and inside the mod folder (inside, Windows refuses to rename the folder)
+        for (const std::wstring& workDir : { base, live }) {
+            Program p(exe, workDir);
+            CHECK(p.running());
+            InstallZipResult r = installZipTo(z2, mods);
+            CHECK(r.error.empty() && !r.staged && r.replaced && allOf("2", "1"));
+            CHECK(p.running());
+            { Program next(exe, base); CHECK(next.running()); }          // the client's next start gets the new program
+            r = installZipTo(z1, mods);                                  // a downgrade, over the old program still running
+            CHECK(r.error.empty() && !r.staged && allOf("1", "2"));
+            CHECK(p.running());
+            p.stop();
+            applyStagedInstallsIn(mods);                                 // the next start
+            CHECK(parked(mods, L"run-mod-").empty());
+        }
+
+        // a later install also removes what a program kept
+        {
+            Program p(exe, base);
+            CHECK(installZipTo(z2, mods).error.empty());
+            CHECK(!parked(mods, L"run-mod-").empty());
+            p.stop();
+            CHECK(installZipTo(z2, mods).error.empty() && allOf("2", "1"));
+            CHECK(parked(mods, L"run-mod-").empty());
+        }
+
+        // read-only files
+        {
+            CHECK(SetFileAttributesW((live + L"\\sub\\data.txt").c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+            Program p(exe, live);
+            CHECK(installZipTo(z1, mods).error.empty() && allOf("1", "2"));
+        }
+
+        // a file that cannot be moved: the old version stays whole; a loaded mod's update waits in .staging for the next start
+        {
+            Program p(exe, live);
+            HANDLE held = CreateFileW((live + L"\\sub\\data.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            CHECK(held != INVALID_HANDLE_VALUE);
+            InstallZipResult r = installZipTo(z2, mods);
+            CHECK(r.error == "could not replace the existing mod folder" && allOf("1", "2") && p.running());
+            InstallZipOptions opts;
+            opts.isModLoaded = [](const std::string&) { return true; };
+            r = installZipTo(z2, mods, opts);
+            CHECK(r.error.empty() && r.staged && allOf("1", "2"));
+            CHECK(applyStagedInstallsIn(mods) == 0 && allOf("1", "2"));
+            CHECK(pathExists(mods + L"\\.staging\\run-mod\\helper.exe") && pathExists(mods + L"\\.staging\\run-mod\\mod.json"));
+            CloseHandle(held);
+            CHECK(applyStagedInstallsIn(mods) == 1 && allOf("2", "1") && p.running());
+        }
+
+        // the process dies in the middle: no mod.json is left to load a mix, and the old files stay in .trash
+        {
+            std::wstring staged = mods + L"\\.staging\\run-mod";
+            CreateDirectoryW((mods + L"\\.staging").c_str(), nullptr);
+            InstallZipOptions opts;
+            opts.stageOnly = true;
+            CHECK(installZipTo(z1, mods, opts).staged);
+            int moves = 0;
+            std::string err;
+            bool rbFailed = false;
+            CHECK(!swapStagedFolder(mods, staged, live, &err, &rbFailed,
+                                    [&](const std::wstring& a, const std::wstring& b) {
+                                        // the folder rename is refused; the new mod.json is set aside, 4 old files go out,
+                                        // 1 new one comes in, and nothing moves after that
+                                        ++moves;
+                                        return moves > 1 && moves <= 7 && moveDirRetrying(a, b);
+                                    }));
+            CHECK(rbFailed && err.find(".trash") != std::string::npos);
+            CHECK(!pathExists(live + L"\\mod.json"));
+            applyStagedInstallsIn(mods);                                 // the sweep keeps the only copy of the old mod.json
+            bool kept = false;
+            for (const std::wstring& d : parked(mods, L"run-mod-"))
+                kept = kept || readFile(d + L"\\mod.json").find("\"version\":\"2\"") != std::string::npos;
+            CHECK(kept);
+            CHECK(installZipTo(z2, mods).error.empty() && allOf("2", "1"));
+            CHECK(parked(mods, L"run-mod-").empty());
+        }
+
+        // a mod without a program: a folder that cannot be renamed is refused as before, no file is touched one by one
+        {
+            std::wstring plain = mods + L"\\plain-mod", staged = mods + L"\\.staging\\plain-mod";
+            CreateDirectoryW(plain.c_str(), nullptr);
+            CreateDirectoryW((mods + L"\\.staging").c_str(), nullptr);
+            CreateDirectoryW(staged.c_str(), nullptr);
+            std::ofstream(plain + L"\\mod.json") << "{\"id\":\"plain-mod\"}";
+            std::ofstream(staged + L"\\mod.json") << "{\"id\":\"plain-mod\"}";
+            int moves = 0;
+            CHECK(!swapStagedFolder(mods, staged, plain, nullptr, nullptr,
+                                    [&](const std::wstring&, const std::wstring&) { ++moves; return false; }));
+            CHECK(moves == 1 && pathExists(plain + L"\\mod.json") && pathExists(staged + L"\\mod.json"));
+            cleanDir(staged);
+            cleanDir(plain);
+        }
+
+        // uninstall while the program runs: the mod is gone at once, the program goes on, its file goes later
+        {
+            Program p(exe, base);
+            RemoveOutcome r = removeModFolder(mods, "run-mod");
+            CHECK(r.result == RemoveResult::Removed && r.leftover && !pathExists(live) && p.running());
+            applyStagedInstallsIn(mods);
+            CHECK(!parked(mods, L"run-mod-").empty());
+            p.stop();
+            applyStagedInstallsIn(mods);
+            CHECK(parked(mods, L"run-mod-").empty());
+        }
     }
 
     cleanDir(root);

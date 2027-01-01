@@ -40,6 +40,9 @@ enum { CU_SETTING_CHOICE = 3 };      /* beside CuSettingType's CU_SETTING_BOOL /
 /* Free text (a text-entry). A core older than 0.4.0 skips "text" entries when it parses mod.json, so a newer
    ui.dll never sees this type there. Mods read it with settingGet (the declared default when missing or bad). */
 enum { CU_SETTING_TEXT = 4 };
+/* mod.json "button" and a "choice" with "liveOptions" (1.3.0; a core that lists them has pressModSetting). Neither has a default.
+   The options of a list are what the mod supplied last (cubays.exp.settings), their labels as they are in every language. */
+enum { CU_SETTING_BUTTON = 5, CU_SETTING_LIST = 6 };
 
 typedef struct CuModSettingOption {
     const char* value;          /* stored text */
@@ -49,16 +52,16 @@ typedef struct CuModSettingOption {
 
 typedef struct CuModSetting {
     const char* key;
-    int type;                   /* CU_SETTING_BOOL, CU_SETTING_INT, CU_SETTING_CHOICE or CU_SETTING_TEXT */
+    int type;                   /* CU_SETTING_ BOOL, INT, CHOICE, TEXT, BUTTON or LIST */
     const char* labelEn;
     const char* labelZh;
     const char* hintEn;         /* "" when none */
     const char* hintZh;
-    const char* unitsEn;        /* CU_SETTING_INT: shown beside the box; "" when none */
+    const char* unitsEn;        /* CU_SETTING_INT: shown beside the box; CU_SETTING_LIST: shown while there are no options; "" when none */
     const char* unitsZh;
     const char* defaultValue;   /* stored text: "true" / "false", an integer, an option's value, the default text */
     int min, max;               /* CU_SETTING_INT; CU_SETTING_TEXT: 0 and the longest text in bytes */
-    int optionCount;            /* CU_SETTING_CHOICE: at least 1 */
+    int optionCount;            /* CU_SETTING_CHOICE: at least 1; CU_SETTING_LIST: 0 or more */
     const CuModSettingOption* options;
 } CuModSetting;
 
@@ -244,12 +247,14 @@ typedef struct CuUiApi {
     /* Uninstalls a mod (the user was asked first). UI thread. Queued: the core runs it as its own task, outside every mod
        callback (it unloads the mod), and shows the result boxes itself (a file in use, nothing done); returns
        CU_UNINSTALL_QUEUED, or CU_UNINSTALL_UNKNOWN for no such mod. flags: CU_UNINSTALL_DELETE_SETTINGS also deletes its
-       settings\<id>.json; CU_UNINSTALL_CLEAR_DATA first clears its project data of every project, only once the uninstall
+       settings\<id>.json, CU_UNINSTALL_DELETE_KEYS its kept key command
+       bindings (each when its files really go); CU_UNINSTALL_CLEAR_DATA first clears its project data of every project, only once the uninstall
        cannot be refused any more (when the clear does not complete, nothing is uninstalled). sync follows. */
     int  (*uninstallMod)(const char* modId, int flags);
     /* 1 when the mod was uninstalled but keeps running until Cubase restarts (its files go then). */
     int  (*modUninstallPending)(const char* modId);
-    /* 1 when the mod's settings\<id>.json exists (the settings it keeps across a reinstall). */
+    /* What the mod keeps across a reinstall, as bits: 1 its settings\<id>.json exists, 2 Cubays keeps key command bindings for it
+       (0 = nothing; a caller that only tests for non-zero still gets a settings question). Each has its own uninstall question. */
     int  (*modSettingsStored)(const char* modId);
 
     /* --- Update check and changelog viewer (1.0.0; check CU_UI_API_HAS before use) ---------------------------- */
@@ -308,10 +313,29 @@ typedef struct CuUiApi {
        not inside the mod folder (nothing was started), -1 = the system could not start it. UI thread. */
     int  (*modIntro)(const char* modId);
     int  (*openModIntro)(const char* modId);
+
+    /* --- Restore defaults (1.2.0; check CU_UI_API_HAS before use) ------------------------------------------------------ */
+    /* The user was asked first (cubaseAsk). UI thread. restoreModSettings takes every setting the mod declares in mod.json "settings"
+       out of its settings\<modId>.json, so each reads as its declared default again (and follows a later change of the default); what
+       the mod keeps under other keys stays, and so do its key commands and project data. The mod's settingSubscribe callbacks hear of
+       each setting whose value changed, as for a change on the page, and the pages' sync follows. 1 = restored, 0 = none of them was
+       stored, -1 = the file cannot be read or written (left as it was; logged), -2 = no such mod. */
+    int  (*restoreModSettings)(const char* modId);
+    /* The same for Cubays' own section (Mods tab, automatic updates, install target, frequency, download mirrors; not a mod's Auto
+       update switch, which is on the mod's row): 1, 0 or -1 as above. The Mods tab comes back where the default puts it. */
+    int  (*restoreCubaysSettings)(void);
+    /* 1 when Cubays' own section shows the defaults throughout (what Restore defaults would leave unchanged). */
+    int  (*cubaysSettingsAtDefault)(void);
+
+    /* --- A mod's own button (1.3.0; check CU_UI_API_HAS before use) ----------------------------------------------------- */
+    /* A CU_SETTING_BUTTON was clicked: the mod's settingSubscribe callbacks run with its key, queued. 1 = started, 0 = not: the mod
+       is not running or does not listen, or a click of this mod is still being handled. Call it inside the click, not from queued
+       work, which stands still while the mod has a dialog open (settinglist.h clickButton). UI thread. */
+    int  (*pressModSetting)(const char* modId, const char* key);
 } CuUiApi;
 
 enum { CU_UI_SURFACE_SETTINGS = 0, CU_UI_SURFACE_ZONE = 1 };
-enum { CU_UNINSTALL_DELETE_SETTINGS = 1, CU_UNINSTALL_CLEAR_DATA = 2 };
+enum { CU_UNINSTALL_DELETE_SETTINGS = 1, CU_UNINSTALL_CLEAR_DATA = 2, CU_UNINSTALL_DELETE_KEYS = 4 };
 /* uninstallMod results (the call itself returns only QUEUED or UNKNOWN; the rest is what the core's task found, logged) */
 enum {
     CU_UNINSTALL_QUEUED = 4,        /* accepted: the core runs it next */

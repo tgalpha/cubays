@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <psapi.h>
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstddef>
@@ -18,8 +19,10 @@
 #include "cubase15.h"
 #include "update_logic.h"
 #include "hooks.h"
+#include "kept_walk.h"
 #include "log.h"
 #include "symbols.h"
+#include "tracks_logic.h"
 #include "watchdog.h"
 
 namespace cucu::cb {
@@ -70,7 +73,8 @@ const SlotUse kSlotUses[] = {
                                                  "ProgramList.vslot.getSubListCount" } },
     { ".?AVValue@Binding@Steinberg@@", 0,    { "BindingValue.vslot.getMin", "BindingValue.vslot.getMax",
                                                "BindingValue.vslot.valueAtIndex" } },
-    { ".?AVValue@Binding@Steinberg@@", 0x10, { "IValue.vslot.toString", "IValue.vslot.getInt", "IValue.vslot.setInt" } },
+    { ".?AVValue@Binding@Steinberg@@", 0x10, { "IValue.vslot.toString", "IValue.vslot.getInt", "IValue.vslot.setInt",
+                                               "IValue.vslot.edit" } },
     { ".?AVUView@Steinberg@@",         0,    { "UView.vslot.getWindow", "UView.vslot.insertView", "UView.vslot.removeView" } },
     { ".?AVUContainer@Steinberg@@",    0,    { "UContainer.vslot.relayout" } },
     { ".?AVUPopupWindow@Steinberg@@",  0,    { "UWindow.vslot.show", "UWindow.vslot.addView" } },
@@ -87,6 +91,12 @@ const SlotUse kProjectSlotUses[] = {
     { ".?AVMRoot@Steinberg@@",         0x98, { "IProject.vslot.getPath" } },
     { ".?AVFNPath@Steinberg@@",        0,    { "FNPath.vslot.getName", "FNPath.vslot.getPath" } },
     { ".?AVFNPath@Steinberg@@",        0x10, {} },
+};
+
+// The project's display name only (projectName): judged on its own, so a change there turns off the name, not the project
+// path reads.
+const SlotUse kProjectNameSlotUses[] = {
+    { ".?AVMRoot@Steinberg@@",         0,    { "MRoot.vslot.getName" } },
 };
 
 // The track Inspector section calls (inspector.cpp): looked up in the same scan as kSlotUses but judged on their own,
@@ -136,6 +146,7 @@ const SlotUse kModConnSlotUses[] = {
                                                               "ModService.vslot.activateConnection" } },
     { ".?AVService@Modulators@Automation@Steinberg@@", 0x10, { "ModService.vslot.connectionsForSource",
                                                               "ModService.vslot.connectionsForTargetDevice",
+                                                              "ModService.vslot.setRootValue",
                                                               "ModService.vslot.getRootValue" } },
 };
 
@@ -167,6 +178,7 @@ const char* const kWin32PlugViewRtti = ".?AVWin32PlugView@Platform@UI@Steinberg@
 int  g_layout = -1;                 // -1 not run, 0 failed, 1 ok
 int  g_projectLayout = -1;          // kProjectSlotUses, same scan: -1 not run, 0 failed, 1 ok
 uintptr_t g_fnpathIPathVt = 0;      // FNPath's IPath vtable (FNPath + 0x10), from the same scan
+uintptr_t g_projectNameVt = 0;      // MRoot's primary vtable, from the same scan; 0: kProjectNameSlotUses failed
 uintptr_t g_zoneViewVt[2]{};        // kZoneViewRtti's primary vtables, from the same scan; 0: zone views are not fitted
 uintptr_t g_win32PlugViewVt = 0;    // kWin32PlugViewRtti's primary vtable, from the same scan; 0: no UPlugView is found
 int  g_trackQcLayout = -1;          // kTrackQcSlotUses, same scan: -1 not run, 0 failed, 1 ok
@@ -273,8 +285,9 @@ bool verifyLayout()
     constexpr size_t kInspector = std::size(kInspectorSlotUses), kTrackQc = std::size(kTrackQcSlotUses);
     constexpr size_t kMod = std::size(kModulatorSlotUses), kModLearn = std::size(kModLearnSlotUses);
     constexpr size_t kModConn = std::size(kModConnSlotUses), kModPanel = std::size(kModPanelSlotUses);
+    constexpr size_t kName = std::size(kProjectNameSlotUses);
     std::vector<std::pair<std::string, uint32_t>> specs;
-    specs.reserve(kMain + kProject + kZone + 1 + kInspector + kTrackQc + kMod + kModLearn + kModConn + kModPanel);
+    specs.reserve(kMain + kProject + kZone + 1 + kInspector + kTrackQc + kMod + kModLearn + kModConn + kModPanel + kName);
     for (auto& u : kSlotUses) {
         const bool menu = !strcmp(u.rtti, ".?AVUMenu@Steinberg@@");
         specs.emplace_back(u.rtti, menu ? sym::off("UMenu.itemsSubobj", u.colOff) : u.colOff);
@@ -288,7 +301,17 @@ bool verifyLayout()
     for (auto& u : kModLearnSlotUses) specs.emplace_back(u.rtti, u.colOff);
     for (auto& u : kModConnSlotUses) specs.emplace_back(u.rtti, u.colOff);
     for (auto& u : kModPanelSlotUses) specs.emplace_back(u.rtti, u.colOff);
+    for (auto& u : kProjectNameSlotUses) specs.emplace_back(u.rtti, u.colOff);
     auto vts = hooks::vtablesOf(specs);
+
+    {
+        const size_t at = kMain + kProject + kZone + 1 + kInspector + kTrackQc + kMod + kModLearn + kModConn + kModPanel;
+        size_t checkedN = 0;
+        std::string badN = checkSlotUses(kProjectNameSlotUses, vts.data() + at, kName, checkedN);
+        if (badN.empty()) g_projectNameVt = vts[at];
+        if (badN.empty()) CU_LOGI("project name: %zu vtable slot uses verified", checkedN);
+        else CU_LOGW("project name: layout check failed, unavailable this session: %s", badN.c_str());
+    }
 
     {
         const size_t at = kMain + kProject + kZone + 1 + kInspector + kTrackQc + kMod + kModLearn + kModConn;
@@ -765,10 +788,10 @@ void* activeRoot()
     return guard(root, "MRoot") ? root : nullptr;
 }
 
-static void* sehProjectPath(void* iproject, int slot)
+static void* sehProjectPath(void* iproject, int slot, bool* faulted = nullptr)
 {
     __try { return vcall<void*>(iproject, slot); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { if (faulted) *faulted = true; return nullptr; }
 }
 
 static bool hasProjectFileExt(const std::wstring& name)
@@ -892,10 +915,9 @@ bool fnpathFile(void* fnpath, std::wstring& path)
     return true;
 }
 
-void* activeProjectPathObject()
+static void* projectPathObject(void* root)
 {
     if (!projectReadsOk()) return nullptr;
-    void* root = activeRoot();
     int ifaceOff = O("MRoot.projectIface"), slot = O("IProject.vslot.getPath");
     if (!root || ifaceOff <= 0 || slot <= 0) return nullptr;
     void* ipath = sehProjectPath((char*)root + ifaceOff, slot);
@@ -904,17 +926,63 @@ void* activeProjectPathObject()
     return (char*)ipath - 0x10;
 }
 
-bool activeProjectFile(std::wstring& path)
+void* activeProjectPathObject() { return projectPathObject(activeRoot()); }
+
+bool projectFile(void* root, std::wstring& path)
 {
     path.clear();
     std::wstring p;
-    if (!fnpathFile(activeProjectPathObject(), p) || !hasProjectFileExt(p)) return false;
+    if (!fnpathFile(projectPathObject(root), p) || !hasProjectFileExt(p)) return false;
     size_t dot = p.rfind(L'.');
     std::wstring ext = p.substr(dot);
     for (wchar_t& c : ext) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
     if (ext == L".bak") return false;                       // an auto-save opened as is: not a project file of its own
     path = std::move(p);
     return true;
+}
+
+bool activeProjectFile(std::wstring& path) { return projectFile(activeRoot(), path); }
+
+ProjectPath activeProjectPath(std::wstring& path)
+{
+    if (activeProjectFile(path)) return ProjectPath::File;
+    void* root = projectReadsOk() ? activeRoot() : nullptr;
+    int ifaceOff = O("MRoot.projectIface"), slot = O("IProject.vslot.getPath");
+    int dirOff = O("FNPath.dir"), nameOff = O("FNPath.name");
+    if (!root || ifaceOff <= 0 || slot <= 0 || dirOff <= 0 || nameOff <= 0) return ProjectPath::Unknown;
+    bool faulted = false;
+    if (!sehProjectPath((char*)root + ifaceOff, slot, &faulted)) return faulted ? ProjectPath::Unknown : ProjectPath::None;
+    void* fnpath = activeProjectPathObject();
+    if (!fnpath || !guard(fnpath, "FNPath")) return ProjectPath::Unknown;
+    // A saved project's path has a folder and a name with an extension.
+    return fstringText((char*)fnpath + dirOff).empty() || !hasProjectFileExt(widen(fstringText((char*)fnpath + nameOff)))
+        ? ProjectPath::None : ProjectPath::Unknown;
+}
+
+// Copies what Cubase's getName returns (borrowed; the next call for any project can overwrite it) into buf. The length
+// without the NUL; 0: no name, longer than buf, or a fault.
+static size_t sehProjectName(void* root, int slot, wchar_t* buf, size_t cap)
+{
+    __try {
+        const wchar_t* s = vcall<const wchar_t*>(root, slot);
+        for (size_t n = 0; s && n < cap; ++n)
+            if (!(buf[n] = s[n])) return n;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return 0;
+}
+
+bool projectName(void* root, std::wstring& name)
+{
+    name.clear();
+    const int slot = O("MRoot.vslot.getName");
+    uintptr_t vt = 0;
+    if (!root || slot <= 0 || !projectReadsOk() || !g_projectNameVt || !hooks::safeCopy(root, &vt, sizeof vt) ||
+        vt != g_projectNameVt) return false;
+    wchar_t buf[1024];
+    const size_t n = sehProjectName(root, slot, buf, std::size(buf));
+    name.assign(buf, n);
+    return n > 0;
 }
 
 DocKind documentKind(void* doc, void** rootOut)
@@ -931,6 +999,20 @@ DocKind documentKind(void* doc, void** rootOut)
     if (rootOut) *rootOut = r;
     if (!r) return DocKind::Copy;
     return isTypeOfCached(r, "MRoot") ? DocKind::OtherProject : DocKind::Unknown;
+}
+
+static bool sehListContains(void* list, int slot, void* root)
+{
+    __try { return vcall<bool>(list, slot, root); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool projectOpen(void* root)
+{
+    int listOff = O("MProject.projectList"), slot = O("MProjectList.vslot.contains");
+    auto pp = (void**)sym::get("gProject");
+    if (!root || listOff <= 0 || slot <= 0 || !projectReadsOk() || !pp || !*pp || !guard(*pp, "MProject")) return false;
+    return sehListContains((char*)*pp + listOff, slot, root);
 }
 
 bool projectFileAvailable() { return projectReadsOk(); }
@@ -983,10 +1065,23 @@ void* trackDeviceNode(void* track)
     // A plain read, no virtual call: the stored MTrack has no dependent and may be gone, and a stale read can then
     // only answer wrongly, never run code. Slot 28 (getDeviceNode) is 0x1c80010 = `mov rax,[rcx+0xC8]; ret` in the
     // vtables of MTrack, MAudioTrack, MAutomationTrack, MInstrumentTrack, MMidiTrack and Video::MVideoTrack.
-    int off = O("MTrack.deviceNode");
+    static int off = 0;             // asked for every track of a list
+    if (off <= 0) off = O("MTrack.deviceNode");
     void* dev = nullptr;
     if (!track || off <= 0 || !hooks::safeCopy((const char*)track + off, &dev, sizeof dev)) return nullptr;
     return dev;
+}
+
+// The track a selected row belongs to: the row's own, or for an open lane the one it lies under. Cubase asks the same way
+// (MAutomationTrackEvent's isSelected).
+static void* trackOfRow(void* event)
+{
+    auto fromList = sym::fn<void*(__fastcall*)(void*, int32_t)>("MTrackEvent::fromList");
+    for (int depth = 0; event && depth < 4 && tracks::isLane(className(event)); ++depth) {
+        void* list = vcall<void*>(event, O("MEvent.vslot.getParent"));
+        event = list && fromList ? fromList(list, 0) : nullptr;
+    }
+    return event;
 }
 
 void* selectedChannel(void** trackEvent, void** trackOut)
@@ -1001,7 +1096,8 @@ void* selectedChannel(void** trackEvent, void** trackOut)
     if (!collect) return nullptr;
     std::vector<void*> tracks;      // same MSVC STL + same ucrt heap as Cubase (/MD release)
     collect(trackList, &tracks);
-    for (void* t : tracks) {
+    for (void* row : tracks) {
+        void* t = trackOfRow(row);
         void* trk = (t && guard(t, "MTrackEvent")) ? at(t, O("MTrackEvent.track")) : nullptr;
         if (!trk) continue;
         void* dev = vcall<void*>(trk, O("Track.vslot.getDeviceNode"));
@@ -1081,6 +1177,8 @@ constexpr int kArrayCountSlot = 0xD0 / 8;     // CmArray: int32 count()
 constexpr int kArrayAtSlot = 0x108 / 8;       // CmArray: entry at(int32)
 constexpr int kEntryTrackEvent = 0x50;        // entry: MTrackEvent*
 int g_walkVerified = -1;                      // -1 not checked, 0 no, 1 yes
+const char* g_walkWhy = "";                   // listedTracks(): where the last failed walk stopped
+bool g_walkNotBuilt = false;                  // ... because the project has no track list (yet / any more)
 
 bool walkVerified()
 {
@@ -1176,47 +1274,65 @@ std::string className(void* o)
 
 bool trackWalkAvailable() { return walkVerified(); }
 
+const char* listedTracksWhy() { return g_walkWhy; }
+bool listedTracksNotBuilt() { return g_walkNotBuilt; }
+
 bool listedTracks(std::vector<ListedTrack>& out)
 {
     out.clear();
-    if (!walkVerified()) return false;
+    g_walkWhy = "";
+    g_walkNotBuilt = false;
+    if (!walkVerified()) { g_walkWhy = "walk not verified on this build"; return false; }
     void* root = activeRoot();
     if (!root) return true;   // no project: no tracks
+    static kept::List<ListedTrack> last;
+    if (last.get(root, out)) return true;
     void* coll = nullptr;
-    if (!hooks::safeCopy((char*)root + O("MRoot.trackList"), &coll, sizeof coll) || !coll) return false;
-    if (!isClass(coll, "PTrackListCollection")) { logWalkStepOnce("track list collection", coll); return false; }
+    if (!hooks::safeCopy((char*)root + O("MRoot.trackList"), &coll, sizeof coll)) { g_walkWhy = "MRoot.trackList unreadable"; return false; }
+    // Null while a project opens (its root is there before its track list is built; seen on every start of Cubase 16.0.10
+    // with a project) and when it closes (the list is gone before the root): not a failed walk, there is no list to read.
+    if (!coll) { g_walkWhy = "MRoot.trackList is null"; g_walkNotBuilt = true; return false; }
+    if (!isClass(coll, "PTrackListCollection")) { logWalkStepOnce("track list collection", coll); g_walkWhy = "collection is not a PTrackListCollection"; return false; }
     void* list = (char*)coll + kCollectionList;
-    if (!isClass(list, "CmLinkedList")) { logWalkStepOnce("track list", list); return false; }
+    if (!isClass(list, "CmLinkedList")) { logWalkStepOnce("track list", list); g_walkWhy = "list is not a CmLinkedList"; return false; }
     void* it = nullptr;
-    if (!sehVcall(it, list, kListIteratorSlot) || !it) return false;
-    if (!isClass(it, "CmLinkedListIterator")) { logWalkStepOnce("track list iterator", it); return false; }   // left allocated: nothing of an unknown class is called
+    if (!sehVcall(it, list, kListIteratorSlot) || !it) { g_walkWhy = "newIterator failed"; return false; }
+    if (!isClass(it, "CmLinkedListIterator")) { logWalkStepOnce("track list iterator", it); g_walkWhy = "iterator is not a CmLinkedListIterator"; return false; }   // left allocated: nothing of an unknown class is called
     int trackOff = O("MTrackEvent.track");
     bool ok = true;
+    int lists = 0;            // the first has what is not divided off, the second one is above it in the window
     for (int nodes = 0; ok && nodes < 100000; ++nodes) {
         bool done = true;
-        if (!sehVcall(done, it, kIterDoneSlot)) { ok = false; break; }
+        if (!sehVcall(done, it, kIterDoneSlot)) { g_walkWhy = "iterator done() failed"; ok = false; break; }
         if (done) break;
         void* node = nullptr;
-        if (!sehVcall(node, it, kIterNextSlot) || !node) { ok = false; break; }
+        if (!sehVcall(node, it, kIterNextSlot) || !node) { g_walkWhy = "iterator next() failed"; ok = false; break; }
         if (!isClass(node, "PTrackList")) { logWalkStepOnce("track list node", node); continue; }
+        ++lists;
         void* arr = (char*)node + kTrackListArray;
         if (!isClass(arr, "CmArray")) { logWalkStepOnce("track list array", arr); continue; }
         int32_t n = 0;
-        if (!sehVcall(n, arr, kArrayCountSlot)) { ok = false; break; }
+        if (!sehVcall(n, arr, kArrayCountSlot)) { g_walkWhy = "array count() failed"; ok = false; break; }
         for (int32_t i = 0; i < n && i < 100000; ++i) {
             void* entry = nullptr;
-            if (!sehVcall(entry, arr, kArrayAtSlot, i)) { ok = false; break; }
+            if (!sehVcall(entry, arr, kArrayAtSlot, i)) { g_walkWhy = "array at() failed"; ok = false; break; }
             void* tev = nullptr;
             if (!entry || !hooks::safeCopy((char*)entry + kEntryTrackEvent, &tev, sizeof tev) || !tev) continue;
             if (!isTrackEvent(tev)) { logWalkStepOnce("track list entry's event", tev); continue; }
+            if (tracks::isLane(className(tev))) {   // an open lane has a row of its own, under its track
+                if (!out.empty() && trackSelected(tev) == 1) out.back().laneSelected = true;
+                continue;
+            }
             ListedTrack t;
             t.trackEvent = tev;
             hooks::safeCopy(tev, &t.vtable, sizeof t.vtable);
             hooks::safeCopy((char*)tev + trackOff, &t.track, sizeof t.track);
+            t.upper = lists > 1;
             out.push_back(t);
         }
     }
-    if (!sehDeleteIterator(it)) ok = false;
+    if (!sehDeleteIterator(it)) { g_walkWhy = "iterator delete failed"; ok = false; }
+    if (ok) last.put(root, out);
     return ok;
 }
 
@@ -1307,6 +1423,20 @@ void* effectComponentHandler(void* e)
     return (e && isTypeOf(e, "VstCtrlInternalEffect")) ? (char*)e + O("Effect.componentHandler") : nullptr;
 }
 
+// Not the handler's beginEdit / endEdit, which are the plug-in's side: endEdit (0x2069420) takes the value from the
+// controller once more, and a plug-in that applies setParamNormalized later (HALion, Groove Agent) still answers the old
+// one there, which Cubase then keeps and sends to the processor in place of the new one.
+bool effectParamEdit(void* e, uint32_t paramId, bool on)
+{
+    if (!e || !isTypeOf(e, "VstCtrlInternalEffect")) return false;
+    const int32_t tag = static_cast<int32_t>(paramId + static_cast<uint32_t>(O("VstParam.tagBase")));
+    void* v = vcall<void*>(e, O("PDeviceNode.vslot.getValueByTag"), tag);
+    if (!v || at<int32_t>(v, O("BindingValue.tag")) != tag || !isTypeOfCached(v, "VstParamValue")) return false;
+    vcall<void>((char*)v + O("BindingValue.ivalue"), O("IValue.vslot.edit"), static_cast<uint8_t>(on ? 1 : 0));
+    return true;
+}
+
+
 void effectOpenEditor(void* e)
 {
     if (!e) return;
@@ -1324,6 +1454,28 @@ void* sehFindWindow(FindWindowFn find, void* desk, void* arg)
 {
     __try { return find(desk, arg); }
     __except (EXCEPTION_EXECUTE_HANDLER) { return (void*)-1; }
+}
+
+using FindModelWindowFn = void* (__fastcall*)(void*, const char*, void*);
+
+void* sehFindModelWindow(FindModelWindowFn find, void* desk, const char* cls, void* model)
+{
+    __try { return find(desk, cls, model); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return (void*)-1; }
+}
+
+constexpr Guid kIWin32WindowIid(0xC406BE43, 0xADB9, 0xC843, 0x90, 0xBA, 0x16, 0x14, 0xD9, 0xB9, 0x2B, 0x62);
+
+HWND sehPlatformHwnd(void* platformWindow, int slot)
+{
+    __try {
+        void* w32 = nullptr;
+        if (static_cast<Steinberg::FUnknown*>(platformWindow)->queryInterface(kIWin32WindowIid.t, &w32) != Steinberg::kResultOk || !w32)
+            return nullptr;
+        HWND h = vcall<HWND>(w32, slot);
+        static_cast<Steinberg::FUnknown*>(w32)->release();
+        return h;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
 int sehCloseEditor(CloseEditorFn fn, void* effect)
@@ -1648,6 +1800,35 @@ uintptr_t win32PlugViewVtable()
     return g_win32PlugViewVt;
 }
 } // namespace
+
+void* windowHandle(void* uwindow)
+{
+    void* holder = nullptr;
+    void* pw = nullptr;
+    const int h = O("UWindow.platformHolder"), w = O("UWindow.platformWindow"), slot = O("IWin32Window.vslot.hwnd");
+    if (!uwindow || !sym::trusted() || h <= 0 || w <= 0 || slot <= 0 ||
+        !hooks::safeCopy((char*)uwindow + h, &holder, sizeof holder) || !holder ||
+        !hooks::safeCopy((char*)holder + w, &pw, sizeof pw) || !pw) return nullptr;
+    HWND hwnd = sehPlatformHwnd(pw, slot);
+    return hwnd && IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId() ? hwnd : nullptr;
+}
+
+bool activeProjectWindow(void*& hwnd)
+{
+    hwnd = nullptr;
+    auto find = sym::fn<FindModelWindowFn>("UDesktop::findWindowByModel");
+    auto desk = (void**)sym::get("gDesktop");
+    void* root = sym::trusted() && projectReadsOk() ? activeRoot() : nullptr;
+    const int docOff = O("MRoot.document");
+    void* doc = nullptr;
+    if (!find || !desk || !*desk || !root || docOff <= 0 || !hooks::safeCopy((char*)root + docOff, &doc, sizeof doc) || !doc ||
+        !isTypeOfCached(doc, "PArrangement")) return false;
+    void* w = sehFindModelWindow(find, *desk, "UWindow", doc);
+    if (w == (void*)-1) { CU_LOGW("project window: Cubase's window lookup faulted"); return false; }
+    HWND inner = static_cast<HWND>(windowHandle(w));
+    hwnd = inner ? GetAncestor(inner, GA_ROOT) : nullptr;
+    return true;
+}
 
 bool effectHasEditorWindow(void* e)
 {
@@ -2016,7 +2197,8 @@ bool findLowerZone(void* topCanvasIPlugView, void* topCanvasFrame, LowerZoneLayo
 
     void* content = nullptr;
     if (!readPtr((char*)out.lowerZone + parentOff, &content) || !content) return false;
-    if (!guard(content, "UContainer") || viewId(content) != "item:content") return false;
+    // The id first: the Right and the Left Zone are TabZoneViews too, and what holds them need not be a UContainer.
+    if (viewId(content) != "item:content" || !guard(content, "UContainer")) return false;
     out.content = content;
 
     void* cnode = nullptr;
@@ -2638,7 +2820,7 @@ bool sceneColors(int first, int count, uint32_t* out, uint32_t* sceneBase)
 {
     uint32_t base = 0;
     if (sceneBase) *sceneBase = 0;
-    if (g_sceneFaulted || first < 0 || count <= 0 || !out || !sym::trusted()) return false;   // vslots: 16.0.5 only
+    if (g_sceneFaulted || first < 0 || count <= 0 || !out || !sym::trusted()) return false;   // vslots: the trusted build only
     auto inst = sym::fn<SceneInstanceFn>("AppScene::instance");
     if (!inst || O("Algorithm.vslot.getColor") <= 0) return false;
     if (!sehSceneColors(inst, first, count, out, &base)) {
@@ -3129,12 +3311,14 @@ bool sehUpdateConnection(void* is, int vs, ModConnection* c)
 // getRootValue's first argument is not the plug-in's IEditController: it calls vslot 5 on it (setComponentState on an
 // IEditController). Cubase's own callers (0x1BE8DE0, 0x1C156A0, 0x1C16580) pass the device queried for the IID at
 // 0x5505F50 (helper 0x189CEC0) and release it after. 1 found, 0 not modulated / no such interface, -1 fault.
-int sehRootValue(void* is, int vs, void* device, const uint8_t* iid, const ModParam* p, double* out)
+int sehRootValue(void* is, int vs, void* device, const uint8_t* iid, const ModParam* p, double* out, const double* set = nullptr)
 {
     void* ifc = nullptr;
     __try {
         if (vcall<int32_t>(device, 0, iid, &ifc) != 0 || !ifc) return 0;
-        int r = vcall<bool>(is, vs, ifc, p, out) ? 1 : 0;
+        int r = 1;
+        if (set) vcall<void>(is, vs, ifc, p, *set, static_cast<uint8_t>(0));    // 0: he does not hold it
+        else r = vcall<bool>(is, vs, ifc, p, out) ? 1 : 0;
         vcall<uint32_t>(ifc, 2);
         return r;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
@@ -3231,20 +3415,39 @@ bool modUpdateConnection(const ModConnRec& c)
     return true;
 }
 
-int modRootValue(void* device, const ModParam& p, double* out)
+namespace {
+// The IID is a constant (the interface Cubase queries a target device for). The ModRoot.iid symbol, found on every
+// build, only guards it: a call runs only when the bytes at the resolved address equal this, anything else turns it off.
+constexpr uint8_t kRootIid[16] = { 0x64, 0xE1, 0xBC, 0x65, 0x12, 0xFF, 0x68, 0x4B,
+                                   0xBF, 0x9C, 0x98, 0x9D, 0x50, 0x1D, 0xD4, 0x6B };
+
+void* rootService(void* device)
 {
-    // The IID as Cubase 16.0.5 has it; anything else at the resolved address turns the call off.
-    static const uint8_t kIid[16] = { 0x64, 0xE1, 0xBC, 0x65, 0x12, 0xFF, 0x68, 0x4B,
-                                      0xBF, 0x9C, 0x98, 0x9D, 0x50, 0x1D, 0xD4, 0x6B };
     void* is = modConnectionsAvailable() ? modService() : nullptr;
     const uint8_t* iid = reinterpret_cast<const uint8_t*>(sym::get("ModRoot.iid"));
     uint8_t seen[16] = {};
-    if (!is || !device || !out || !iid || !hooks::safeCopy(iid, seen, sizeof seen) || memcmp(seen, kIid, sizeof kIid) != 0 ||
-        !guard(device, "VstCtrlInternalEffect"))
-        return -1;
-    int r = sehRootValue(is, O("ModService.vslot.getRootValue"), device, kIid, &p, out);
+    const bool ok = is && device && iid && hooks::safeCopy(iid, seen, sizeof seen) && memcmp(seen, kRootIid, sizeof kRootIid) == 0 && isTypeOfCached(device, "PDeviceNode");
+    return ok ? is : nullptr;
+}
+} // namespace
+
+int modRootValue(void* device, const ModParam& p, double* out)
+{
+    void* is = out ? rootService(device) : nullptr;
+    if (!is) return -1;
+    int r = sehRootValue(is, O("ModService.vslot.getRootValue"), device, kRootIid, &p, out);
     if (r < 0) modFault("root value");
-    return r;
+    if (r != 1) return r;
+    std::vector<ModConnRec> all;        // Cubase keeps the setting of a value whose modulator is gone, as it was then
+    if (!modConnectionsOf(nullptr, p.device, all)) return -1;
+    return std::any_of(all.begin(), all.end(), [&](const ModConnRec& c) { return same(c.target, p); }) ? 1 : 0;
+}
+
+void modSetRootValue(void* device, const ModParam& p, double v)
+{
+    double now = 0;
+    if (modRootValue(device, p, &now) != 1 || now == v) return;
+    if (sehRootValue(modService(), O("ModService.vslot.setRootValue"), device, kRootIid, &p, nullptr, &v) < 0) modFault("set root value");
 }
 
 bool modConnListen(void (*onChange)())
@@ -3554,7 +3757,7 @@ bool inspectorAvailable()
     for (uintptr_t v : g_inspectorVt) if (!v) return false;
     int a, b, c, d, e, f;
     return sym::get("CustomSettings::ModelCache::instance") && sym::get("UPlugView::create") &&
-           O("IController.iid") > 0 && inspectorOffsets(a, b, c, d, e, f);
+           inspectorOffsets(a, b, c, d, e, f);
 }
 
 int inspectorItemCondition(const char* focusId, const std::string& condition, bool set)
@@ -3654,8 +3857,10 @@ void* lookupValueOf(void* ic, int slot, const char* name)
 void* contextController(void* context)
 {
     if (!context || !inspectorAvailable()) return nullptr;
-    const void* iid = (const void*)(hooks::host().base + (uint32_t)O("IController.iid"));
-    void* ic = queryUnknown(context, iid);
+    // IController's IID {61E8B7A2-C001-4A7E-8274-058E930171CD}, as Cubase stores it: a value, not an address in Cubase.
+    static const uint8_t kIControllerIid[16] = { 0xA2, 0xB7, 0xE8, 0x61, 0x01, 0xC0, 0x7E, 0x4A,
+                                                 0x82, 0x74, 0x05, 0x8E, 0x93, 0x01, 0x71, 0xCD };
+    void* ic = queryUnknown(context, kIControllerIid);
     if (!ic) return nullptr;
     // Only the Inspector's controller is used this way: its IController sub-object's vtable.
     uintptr_t vt = 0;
@@ -3869,6 +4074,115 @@ std::string viewChain(void* uview, int maxHops)
         cur = par;
     }
     return out;
+}
+
+// ---- guarded helpers shared with cubays.exp.plugins / cubays.exp.mixer_history ----
+namespace {
+uint64_t sehReadInstanceId(void* inst, int slot, bool& ok)
+{
+    ok = false;
+    __try {
+        uint64_t id = vcall<uint64_t>(inst, slot);
+        ok = true;
+        return id;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+} // namespace
+
+bool deviceInstanceId(void* device, uint64_t* out)
+{
+    if (out) *out = 0;
+    if (!device || !sym::trusted()) return false;
+    int off = O("Effect.instance");
+    int vs = O("Instance.vslot.id");
+    if (off <= 0 || vs < 0) return false;
+    void* inst = (char*)device + off;
+    uintptr_t vt = 0, fn = 0;
+    if (!hooks::safeCopy(inst, &vt, sizeof vt) || !vt ||
+        !hooks::safeCopy((const void*)(vt + 8 * (size_t)vs), &fn, sizeof fn) ||
+        !hooks::isCodeAddr(fn))
+        return false;
+    bool ok = false;
+    uint64_t id = sehReadInstanceId(inst, vs, ok);
+    if (!ok || !id) return false;
+    if (out) *out = id;
+    return true;
+}
+
+void* effectComponent(void* effect)
+{
+    if (!effect || !sym::trusted() || !isTypeOfCached(effect, "VstCtrlInternalEffect")) return nullptr;
+    int compHostOff = O("Effect.compHost");
+    int ifaceOff = O("VstEditController.controller");
+    if (compHostOff <= 0 || ifaceOff < 0) return nullptr;
+    void* host = nullptr;
+    if (!hooks::safeCopy((const char*)effect + compHostOff, &host, sizeof host) || !host) return nullptr;
+    void* comp = nullptr;
+    if (!hooks::safeCopy((const char*)host + ifaceOff, &comp, sizeof comp) || !comp) return nullptr;
+    void* vt = nullptr;
+    if (!hooks::safeCopy(comp, &vt, sizeof vt) || !vt) return nullptr;
+    return comp;
+}
+
+bool safeEffectInterfaces(void* effect, void** compOut, void** ctrlOut)
+{
+    if (compOut) *compOut = nullptr;
+    if (ctrlOut) *ctrlOut = nullptr;
+    if (!effect || !sym::trusted() || !isTypeOfCached(effect, "VstCtrlInternalEffect")) return false;
+    int compHostOff = O("Effect.compHost");
+    int ctrlHostOff = O("Effect.editControllerHost");
+    int ifaceOff = O("VstEditController.controller");
+    if (compHostOff <= 0 || ctrlHostOff <= 0 || ifaceOff < 0) return false;
+
+    void* compHost = nullptr;
+    void* ctrlHost = nullptr;
+    if (!hooks::safeCopy((const char*)effect + compHostOff, &compHost, sizeof compHost) || !compHost) return false;
+    if (!hooks::safeCopy((const char*)effect + ctrlHostOff, &ctrlHost, sizeof ctrlHost)) return false;
+
+    void* comp = nullptr;
+    void* compVt = nullptr;
+    if (!hooks::safeCopy((const char*)compHost + ifaceOff, &comp, sizeof comp) || !comp) return false;
+    if (!hooks::safeCopy(comp, &compVt, sizeof compVt) || !compVt) return false;
+
+    void* ctrl = nullptr;
+    if (ctrlHost) {
+        void* ctrlVt = nullptr;
+        if (hooks::safeCopy((const char*)ctrlHost + ifaceOff, &ctrl, sizeof ctrl) && ctrl) {
+            if (!hooks::safeCopy(ctrl, &ctrlVt, sizeof ctrlVt) || !ctrlVt) ctrl = nullptr;
+        }
+    }
+    if (compOut) *compOut = comp;
+    if (ctrlOut) *ctrlOut = ctrl;
+    return true;
+}
+
+bool safeReadFString(const void* fstr, std::wstring& out, uint32_t maxChars)
+{
+    out.clear();
+    if (!fstr || !sym::trusted()) return false;
+    int bufOff = O("FString.buffer");
+    int flagsOff = O("FString.flags");
+    if (bufOff < 0 || flagsOff < 0) return false;
+    const void* buf = nullptr;
+    uint32_t flags = 0;
+    if (!hooks::safeCopy((const char*)fstr + bufOff, &buf, sizeof buf)) return false;
+    if (!hooks::safeCopy((const char*)fstr + flagsOff, &flags, sizeof flags)) return false;
+    uint32_t len = flags & 0x3FFFFFFFu;
+    if (!buf || len == 0) return true;
+    if (len > maxChars) return false;
+    if (flags & 0x40000000u) {
+        out.resize(len);
+        if (!hooks::safeCopy(buf, out.data(), (size_t)len * sizeof(wchar_t))) { out.clear(); return false; }
+    } else {
+        std::string bytes(len, '\0');
+        if (!hooks::safeCopy(buf, bytes.data(), len)) return false;
+        int n = MultiByteToWideChar(CP_ACP, 0, bytes.data(), (int)len, nullptr, 0);
+        out.resize(n > 0 ? n : 0);
+        if (n > 0) MultiByteToWideChar(CP_ACP, 0, bytes.data(), (int)len, out.data(), n);
+    }
+    return true;
 }
 
 } // namespace cucu::cb

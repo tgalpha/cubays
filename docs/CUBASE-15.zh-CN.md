@@ -9,8 +9,7 @@
 
 1. 退出 Cubase 和使用同一共享组件的其他宿主。已有 Cubays 用户请先备份配置和 mod。
    15 和 16 共用组件、运行库和用户数据，安装预览版会替换现有运行库。
-2. 运行本分支生成的 `Cubays-Setup-1.0.0-cubase15-preview.exe`，选择含 `Cubase15.exe` 的目录。
-   上游发布的 1.0.0 安装包没有本分支的 15 版适配。
+2. 运行本分支生成的 `Cubays-Setup-1.3.0-cubase15-preview.exe`，选择含 `Cubase15.exe` 的目录。
 3. 在测试工程中打开 **下部区域 → Mods**。点 **Install .zip** 选择可信的 mod 压缩包，
    或在关闭 Cubase 时将文件解压到 `%APPDATA%\Cubays\mods\<mod-id>\`，确认 `mod.json` 位于该目录。
    需要重启的 mod 在下一次启动时生效。mod 会在 Cubase 进程内运行本机代码。
@@ -35,6 +34,7 @@
 
 ## 未覆盖的功能
 
+- 在 Cubase 15 上，SDK 服务开放 `cubays.internals` 和本分支的 `cubays.daw`。上游 1.3.0 新增的服务需要逐项适配后才能在 15 上启用，混音导出继续使用本分支的 MCP 快速导出。
 - [Cuantify](https://github.com/Cubays/cubays-cuantify/blob/51e5d22/mod.json) 和 [Custom](https://github.com/Cubays/cubays-custom/blob/c63c7e4/mod.json) 的 1.0.0 版限定 16.0.5。
   [Currentern](https://github.com/Cubays/cubays-currentern/blob/6b429ac/mod.json) 和 [VST History](https://github.com/Cubays/cubays-vst-history/blob/a137529/mod.json) 的 1.0.0 版限定 16.0.5.174。
   这些 mod 直接使用特定版本的宿主内部结构，需要分别迁移和测试。加载器保留其版本检查。

@@ -1,0 +1,151 @@
+name: Service proposal
+description: Propose a new core service (or an addition to one) for mods that need a Cubase function.
+title: "[Service proposal] "
+labels: ["service-proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you write: check the services list and "Cubase functions the core hooks" in
+        [MODS.md](https://github.com/Cubays/cubays/blob/main/docs/MODS.md#proposing-a-core-service), and the open
+        proposals ([label `service-proposal`](https://github.com/Cubays/cubays/issues?q=label%3Aservice-proposal)).
+
+        This form is for a category that another mod needs too, or that held across two Cubase builds. **If neither is true, do not write an interface draft:** open a post in [Discussions > Ideas](https://github.com/Cubays/cubays/discussions/categories/ideas). One topic per proposal.
+
+        You do not need a version for the core yet: a split, working implementation in your own mod is enough. If we accept the proposal, we agree the interface with you here; then you build it in your fork of Cubays and send a pull request.
+
+        **Do not paste decompiled code, reverse-engineering notes or dumps of Cubase symbols.** List only what your code uses. Do not use leaked Steinberg source code or material under a confidentiality agreement, not even as a reference.
+
+        提交前请先查看 MODS.md 里的服务列表和「核心已 hook 的 Cubase 函数」，以及已有提案。**不要贴反编译代码、逆向笔记或 Cubase 符号转储**，只列出你的代码实际用到的内容。不要使用泄露的 Steinberg 源码或保密协议下的资料，参考也不行。
+
+        此表单用于另一个 mod 也需要、或已在两个 Cubase 版本上成立的类别。**两条都不满足时，不要写接口草案**，请到 [Discussions > Ideas](https://github.com/Cubays/cubays/discussions/categories/ideas) 发帖。一个提案只谈一个主题。
+
+        现在还不用做核心版本：在你自己的 mod 里拆好并跑通就够了。提案被采纳时，我们会在这里和你谈好接口，之后由你在自己的 Cubays fork 里做出来，再提 PR。
+  - type: textarea
+    id: purpose
+    attributes:
+      label: What it is for
+      description: |
+        What a mod does with it, in a few sentences. Which Cubase function or behaviour is involved, and what a user sees.
+
+        中文：一句话到几句话说明它的用途，涉及哪个 Cubase 功能，用户能看到什么。
+    validations:
+      required: true
+  - type: dropdown
+    id: bar
+    attributes:
+      label: Which bar is met
+      description: |
+        Tick every one that is true.
+
+        中文：符合哪一条就勾哪一条，可多选。
+      multiple: true
+      options:
+        - Another mod needs it too
+        - It held across two Cubase builds
+    validations:
+      required: true
+  - type: textarea
+    id: mods
+    attributes:
+      label: Which mods need it
+      description: |
+        Links to the mods (yours and others) that need this.
+
+        中文：需要它的 mod 的链接（你的和别人的）。
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      description: |
+        An existing service to extend, or a new category.
+
+        中文：要扩展的现有服务，或一个新类别。
+      options:
+        - internals
+        - plugins
+        - mixer_history
+        - project
+        - color
+        - color_popup
+        - skin
+        - New category (name it below)
+    validations:
+      required: true
+  - type: input
+    id: category-name
+    attributes:
+      label: New category name, or other category notes
+      description: |
+        For a new category: the name you suggest (`cubays.exp.<category>`, characters `a-z 0-9 . _ -`). Otherwise leave empty or add a note.
+
+        中文：新类别请写建议的名字（`cubays.exp.<类别>`，字符 `a-z 0-9 . _ -`）；否则留空或补充说明。
+  - type: textarea
+    id: fragment
+    attributes:
+      label: Touchpoint fragment and adapter header
+      description: |
+        Your `cubase.json` fragment and the adapter header, or a link to the public mod that has them. See "Merge-ready internals" in MODS.md. Only entries your code uses.
+
+        中文：你的 `cubase.json` 片段和适配器头文件，或指向包含它们的公开 mod 的链接。参见 MODS.md「Merge-ready internals」。只列出代码实际用到的条目。
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: scan
+    attributes:
+      label: Scanner output for your cubase.json (optional)
+      description: |
+        The output of `reuse_scan.py` on your own `cubase.json`, run on your computer and pasted by you (see "Cubase functions mods touch" in MODS.md). It shows where your mod repeats the core or another mod. Nothing is sent unless you paste it.
+
+        中文：（可选）在你自己的电脑上，对你自己的 `cubase.json` 运行 `reuse_scan.py` 得到的输出，由你粘贴（参见 MODS.md「Cubase functions mods touch」）。它会显示你的 mod 在哪些地方与核心或其他 mod 重复。不粘贴就不会发送任何内容。
+      render: text
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: Behaviour list
+      description: |
+        A short list of what the service must keep doing (one line each). It is the baseline for moving the code into core.
+
+        中文：该服务必须保持的行为清单（每条一行），用作迁入核心时的对照基准。
+    validations:
+      required: true
+  - type: input
+    id: implementation
+    attributes:
+      label: Implementation in your own mod
+      description: |
+        A link to the code in your mod that does this today.
+
+        中文：你自己的 mod 中目前实现此功能的代码链接。
+    validations:
+      required: true
+  - type: input
+    id: builds
+    attributes:
+      label: Cubase build(s) your implementation ran on
+      description: |
+        The exact builds, for example `16.0.10.208`; list both if you ticked two builds above. This is about your mod's own implementation, not about calling the proposed service, which does not exist yet.
+
+        中文：完整版本号，例如 `16.0.10.208`；上面勾了两个版本的，两个都写。这里问的是你自己 mod 里的实现，不是调用所提议的服务（它还不存在）。
+    validations:
+      required: true
+  - type: textarea
+    id: demo
+    attributes:
+      label: Something to look at (recommended)
+      description: |
+        Screenshots, a recording, or a link to an HTML page. Say which parts of it show the real Cubase.
+
+        中文：（建议）截图、录屏或 HTML 页面链接，并说明其中哪些部分是真实的 Cubase。
+  - type: checkboxes
+    id: licence
+    attributes:
+      label: Licence
+      description: |
+        中文：许可声明（必选）。
+      options:
+        - label: "I may submit this, and I license what I post here under the licences this repository uses: GNU GPL version 3 with the additional permissions in LICENSE-EXCEPTION for the core, MIT for the SDK (sdk/, so the adapter header)."
+          required: true
